@@ -300,7 +300,7 @@ public final class Project {
             if (Files.isRegularFile(w)) return List.of("cmd.exe", "/c", w.toString());
             Path dists = Path.of(System.getProperty("user.home"), ".m2", "wrapper", "dists");
             if (Files.isDirectory(dists)) {
-                try (Stream<Path> s = Files.walk(dists, 4)) {
+                try (Stream<Path> s = Files.walk(dists, 5)) {
                     Path best = s.filter(p -> p.getFileName().toString().equals("mvn.cmd") && p.getParent().getFileName().toString().equals("bin"))
                             .max(Comparator.comparing(p -> versionKey(p.toString()))).orElse(null);
                     if (best != null) return List.of("cmd.exe", "/c", best.toString());
