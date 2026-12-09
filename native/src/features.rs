@@ -1,13 +1,13 @@
 //! LSP features on top of the analysis.
 
-use crate::analysis::{acc_has, find_type_decl, ExprTy, Sym, Unit, World};
+use crate::analysis::{acc_has, find_type_decl, ExprTy, MethodEntry, Sym, Unit, World};
 use crate::classfile::{ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC};
+use crate::fast::{fx_map_cap, fx_set, FxHashSet};
 use crate::index::Loc;
 use crate::model::{self, Kind, Method, Ty};
-use crate::syntax::{self, field, named_children};
+use crate::syntax::{self, field, find_named, for_each_named};
 use crate::text::{self, range_json};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use tree_sitter::Node;
@@ -47,10 +47,12 @@ pub fn ident_at(u: &Unit, off: usize) -> Option<Node<'_>> {
     None
 }
 
+#[inline]
 pub fn pos_offset(u: &Unit, p: &Value) -> usize {
     u.lines.offset(&u.text, text::as_usize(&p["line"]), text::as_usize(&p["character"]))
 }
 
+#[inline]
 fn range(u: &Unit, s: usize, e: usize) -> Value {
     range_json(&u.lines, &u.text, s, e)
 }
@@ -59,60 +61,41 @@ fn range(u: &Unit, s: usize, e: usize) -> Value {
 
 pub fn diagnostics(w: &World, u: &Unit, check_types: bool) -> Vec<Value> {
     let mut out = Vec::new();
-    let mut stack = vec![u.root()];
-    while let Some(n) = stack.pop() {
-        if out.len() > 100 {
-            break;
-        }
-        if n.is_error() {
-            let (s, e) = (n.start_byte(), n.end_byte());
-            let first_line_end = u.text[s..e].find('\n').map_or(e, |i| s + i);
-            out.push(diag(u, s, first_line_end.max(s + 1).min(u.text.len()), "Syntax error", "syntax"));
-            continue;
-        }
-        if n.is_missing() {
-            let s = n.start_byte();
-            let what = n.kind();
-            out.push(diag(u, s.saturating_sub(1), s, &format!("'{what}' expected"), "syntax"));
-            continue;
-        }
-        if check_types && n.has_error() == false && n.kind() == "type_identifier" {
-            if let Some(m) = unresolved_type(w, u, n) {
-                out.push(m);
+    let root = u.root();
+    if root.has_error() {
+        let mut stack = Vec::with_capacity(64);
+        stack.push(root);
+        while let Some(n) = stack.pop() {
+            if out.len() > 100 {
+                break;
             }
-        }
-        if check_types && matches!(n.kind(), "marker_annotation" | "annotation") {
-            if let Some(name) = field(n, "name").filter(|x| x.kind() == "identifier") {
-                if let Err(false) = w.resolve_simple(u, name, u.t(name)) {
-                    out.push(cant_resolve(u, name));
-                }
+            if n.is_error() {
+                let (s, e) = (n.start_byte(), n.end_byte());
+                let first_line_end = u.text[s..e].find('\n').map_or(e, |i| s + i);
+                out.push(diag(u, s, first_line_end.max(s + 1).min(u.text.len()), "Syntax error", "syntax"));
+                continue;
             }
-        }
-        if check_types && n.kind() == "import_declaration" && !syntax::children(n).iter().any(|k| matches!(k.kind(), "static" | "asterisk")) {
-            if let Some(q) = named_children(n).into_iter().find(|k| k.kind() == "scoped_identifier") {
-                let dotted = syntax::compact(u.t(q));
-                if w.index.lookup_dotted(&dotted).is_none() {
-                    if let Some((pkg, _)) = dotted.rsplit_once('.') {
-                        if w.index.packages.contains(pkg) {
-                            let last = field(q, "name").unwrap_or(q);
-                            out.push(cant_resolve(u, last));
-                        }
+            if n.is_missing() {
+                let s = n.start_byte();
+                let what = n.kind();
+                out.push(diag(u, s.saturating_sub(1), s, &format!("'{what}' expected"), "syntax"));
+                continue;
+            }
+            if !n.has_error() {
+                continue;
+            }
+            let mut c = n.walk();
+            if c.goto_first_child() {
+                loop {
+                    stack.push(c.node());
+                    if !c.goto_next_sibling() {
+                        break;
                     }
                 }
             }
-            continue;
         }
-        if n.kind() == "package_declaration" {
-            continue;
-        }
-        let mut c = n.walk();
-        stack.extend(n.children(&mut c));
-    }
-    // like javac: with a parse error, only parse errors (the rest would cascade from the recovery)
-    if out.iter().any(|d| d["code"] == "syntax") {
-        out.retain(|d| d["code"] == "syntax");
-    } else if check_types && out.len() <= 100 {
-        out.extend(crate::check::Checker::run(w, u));
+    } else if check_types {
+        crate::check::Checker::run_all(w, u, &mut out);
     }
     for (s, e) in crate::check::unused_imports(u) {
         let mut d = crate::check::diag(u, s, e, 4, "fjls.unused.import", "Unused import");
@@ -126,53 +109,13 @@ fn diag(u: &Unit, s: usize, e: usize, msg: &str, code: &str) -> Value {
     crate::check::diag(u, s, e, 1, code, msg)
 }
 
-fn cant_resolve(u: &Unit, n: Node) -> Value {
-    diag(u, n.start_byte(), n.end_byte(), &format!("cannot find symbol\n  symbol:   class {}", u.t(n)), "compiler.err.cant.resolve.location")
-}
-
-fn unresolved_type(w: &World, u: &Unit, n: Node) -> Option<Value> {
-    let name = u.t(n);
-    if name == "var" {
-        return None;
-    }
-    let parent = n.parent()?;
-    match parent.kind() {
-        "type_parameter" => return None,
-        "scoped_type_identifier" => {
-            // only the leftmost part decides: the rest are member classes or a qualified name
-            if named_children(parent).first().map(|f| f.id()) != Some(n.id()) {
-                return None;
-            }
-            if parent.parent().map_or(false, |g| g.kind() == "scoped_type_identifier") {
-                return None;
-            }
-            if w.resolve_simple(u, n, name).is_ok() {
-                return None;
-            }
-            let dotted = syntax::compact(u.t(parent));
-            if w.index.lookup_dotted(&dotted).is_some() || w.index.packages.iter().any(|p| p == name || p.starts_with(&format!("{name}."))) {
-                return None;
-            }
-            return match w.resolve_simple(u, n, name) {
-                Err(false) => Some(cant_resolve(u, n)),
-                _ => None,
-            };
-        }
-        _ => {}
-    }
-    match w.resolve_simple(u, n, name) {
-        Err(false) => Some(cant_resolve(u, n)),
-        _ => None,
-    }
-}
-
 // ------------------------------------------------------------------ code actions
 
 pub fn code_actions(w: &World, u: &Unit, diags: &[Value], only: Option<&Vec<Value>>) -> Vec<Value> {
     let wants = |prefix: &str| only.map_or(true, |o| o.iter().any(|k| k.as_str().map_or(false, |k| k.starts_with(prefix))));
     let mut out = Vec::new();
     if wants("quickfix") {
-        let mut seen = HashSet::new();
+        let mut seen = fx_set();
         for d in diags {
             let code = d["code"].as_str().unwrap_or("");
             let s = pos_offset(u, &d["range"]["start"]);
@@ -238,8 +181,8 @@ fn remove_line(u: &Unit, s: usize, e: usize) -> Value {
 
 fn import_candidates(w: &World, simple: &str) -> Vec<String> {
     let mut c: Vec<String> = w.index.by_simple.get(simple).cloned().unwrap_or_default();
-    let rank = |b: &String| -> (u8, String) {
-        let r = if matches!(w.index.classes.get(b), Some(Loc::Source(_))) {
+    let rank = |b: &str| -> u8 {
+        if matches!(w.index.classes.get(b), Some(Loc::Source(_))) {
             0
         } else if b.starts_with("java.") {
             1
@@ -249,10 +192,9 @@ fn import_candidates(w: &World, simple: &str) -> Vec<String> {
             4
         } else {
             3
-        };
-        (r, b.clone())
+        }
     };
-    c.sort_by_key(rank);
+    c.sort_unstable_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
     c.truncate(20);
     c
 }
@@ -274,20 +216,19 @@ fn needs_import(w: &World, u: &Unit, bin: &str) -> bool {
     if bin.contains('$') || pkg == "java.lang" || pkg == u.ctx.package {
         return false;
     }
-    let dotted = bin.replace('$', ".");
-    if u.ctx.single.iter().any(|s| *s == dotted) || u.ctx.on_demand.iter().any(|s| s == pkg) {
+    let simple = model::simple_name(bin);
+    // Covers both "already imported" and "different class with same simple name already imported"!
+    if u.single_by_simple.contains_key(simple) || u.ctx.on_demand.iter().any(|s| s == pkg) {
         return false;
     }
-    // a different class with the same simple name is already imported
-    let simple = model::simple_name(bin);
-    !u.ctx.single.iter().any(|s| s.rsplit('.').next() == Some(simple)) && w.index.has(bin)
+    w.index.has(bin)
 }
 
 // ------------------------------------------------------------------ completion
 
 struct Items {
     items: Vec<Value>,
-    seen: HashSet<String>,
+    seen: FxHashSet<String>,
     incomplete: bool,
 }
 
@@ -301,18 +242,27 @@ impl Items {
 
 pub fn completion(w: &World, u: &Unit, off: usize, snippets: bool) -> Value {
     let mut start = off;
+    let b = u.text.as_bytes();
     while start > 0 {
-        let c = u.text[..start].chars().next_back().unwrap();
-        if !text::is_ident_char(c) {
-            break;
+        let prev = b[start - 1];
+        if prev < 128 {
+            if !text::is_ident_byte(prev) {
+                break;
+            }
+            start -= 1;
+        } else {
+            let c = u.text[..start].chars().next_back().unwrap();
+            if !text::is_ident_char(c) {
+                break;
+            }
+            start -= c.len_utf8();
         }
-        start -= c.len_utf8();
     }
     let prefix = &u.text[start..off];
     let before = u.text[..start].chars().next_back();
     let edit_range = range(u, start, off);
-    let next_is_paren = u.text[off..].trim_start_matches(|c: char| text::is_ident_char(c)).starts_with('(');
-    let mut it = Items { items: Vec::new(), seen: HashSet::new(), incomplete: false };
+    let next_is_paren = u.text[off..].trim_start_matches(text::is_ident_char).starts_with('(');
+    let mut it = Items { items: Vec::with_capacity(64), seen: fx_set(), incomplete: false };
     let ctx = CompletionCtx { w, u, prefix, edit_range: &edit_range, snippets, next_is_paren };
     if before == Some('.') {
         member_completion(&ctx, start - 1, &mut it);
@@ -324,9 +274,9 @@ pub fn completion(w: &World, u: &Unit, off: usize, snippets: bool) -> Value {
                 _ => None,
             };
             if let Some(t) = ty {
-                for (owner, m, env) in w.methods_of(&t) {
+                for (owner, m, env) in w.methods_of(&t).iter() {
                     if text::matches(&m.name, prefix) {
-                        it.push(format!("m:{}", m.name), ctx.method_item(&owner, &m, &env, false, true));
+                        it.push(format!("m:{}", m.name), ctx.method_item(owner, m, env, false, true));
                     }
                 }
                 it.push("new".into(), json!({"label": "new", "kind": K_KEYWORD, "sortText": "0new"}));
@@ -362,7 +312,13 @@ struct CompletionCtx<'a> {
 
 impl<'a> CompletionCtx<'a> {
     fn method_item(&self, owner: &str, m: &Method, env: &crate::analysis::Env, from_object: bool, bare: bool) -> Value {
-        let params = (0..m.params.len()).map(|i| m.param_label(i, env)).collect::<Vec<_>>().join(", ");
+        let mut params = String::new();
+        for i in 0..m.params.len() {
+            if i > 0 {
+                params.push_str(", ");
+            }
+            params.push_str(&m.param_label(i, env));
+        }
         let ret = m.ret.subst(env).display();
         let insert = if bare || self.next_is_paren {
             m.name.clone()
@@ -426,16 +382,17 @@ impl<'a> CompletionCtx<'a> {
             _ => K_CLASS,
         };
         let rank = if simple.starts_with(self.prefix) { 0 } else { 1 } + if pkg == "java.lang" || pkg == self.u.ctx.package { 0 } else { 2 };
+        let detail = bin.replace('$', ".");
         let mut v = json!({
             "label": simple,
             "labelDetails": {"description": pkg},
             "kind": kind,
-            "detail": bin.replace('$', "."),
+            "detail": detail,
             "sortText": format!("5{rank}{:03}{simple}", simple.len()),
             "textEdit": {"range": self.edit_range, "newText": simple},
         });
         if import {
-            v["additionalTextEdits"] = json!([import_edit(self.u, &bin.replace('$', "."))]);
+            v["additionalTextEdits"] = json!([import_edit(self.u, &detail)]);
         }
         v
     }
@@ -456,29 +413,29 @@ fn member_completion(c: &CompletionCtx, dot: usize, it: &mut Items) {
     };
     match rt {
         ExprTy::Val(t) => {
-            for (_, f, env) in w.fields_of(&t) {
-                if text::matches(&f.name, c.prefix) && !acc_has(f.access, ACC_PRIVATE) || (text::matches(&f.name, c.prefix) && f.decl.is_some()) {
-                    it.push(format!("f:{}", f.name), c.field_item(&f, &env));
+            for (_, f, env) in w.fields_of(&t).iter() {
+                if text::matches(&f.name, c.prefix) && (!acc_has(f.access, ACC_PRIVATE) || f.decl.is_some()) {
+                    it.push(format!("f:{}", f.name), c.field_item(f, env));
                 }
             }
-            for (owner, m, env) in w.methods_of(&t) {
+            for (owner, m, env) in w.methods_of(&t).iter() {
                 if text::matches(&m.name, c.prefix) && (!acc_has(m.access, ACC_PRIVATE) || m.decl.is_some()) {
-                    let key = format!("m:{}({})", m.name, m.params.iter().map(|p| p.subst(&env).display()).collect::<Vec<_>>().join(","));
-                    it.push(key, c.method_item(&owner, &m, &env, owner == "java.lang.Object", false));
+                    let key = format!("m:{}({})", m.name, m.params.iter().map(|p| p.subst(env).display()).collect::<Vec<_>>().join(","));
+                    it.push(key, c.method_item(owner, m, env, owner == "java.lang.Object", false));
                 }
             }
         }
         ExprTy::Type(cls) => {
             let ty = Ty::class(&cls);
-            for (_, f, env) in w.fields_of(&ty) {
+            for (_, f, env) in w.fields_of(&ty).iter() {
                 if acc_has(f.access, ACC_STATIC) && text::matches(&f.name, c.prefix) {
-                    it.push(format!("f:{}", f.name), c.field_item(&f, &env));
+                    it.push(format!("f:{}", f.name), c.field_item(f, env));
                 }
             }
-            for (owner, m, env) in w.methods_of(&ty) {
+            for (owner, m, env) in w.methods_of(&ty).iter() {
                 if m.is_static() && text::matches(&m.name, c.prefix) {
                     let key = format!("m:{}({})", m.name, m.params.iter().map(|p| p.display()).collect::<Vec<_>>().join(","));
-                    it.push(key, c.method_item(&owner, &m, &env, false, false));
+                    it.push(key, c.method_item(owner, m, env, false, false));
                 }
             }
             if let Some(m) = w.model(&cls) {
@@ -496,19 +453,18 @@ fn member_completion(c: &CompletionCtx, dot: usize, it: &mut Items) {
             }
         }
         ExprTy::Pkg(p) => {
-            let pre = format!("{p}.");
-            let mut subs = HashSet::new();
-            for q in &w.index.packages {
-                if let Some(rest) = q.strip_prefix(&pre) {
-                    let seg = rest.split('.').next().unwrap_or(rest);
-                    if text::matches(seg, c.prefix) && subs.insert(seg.to_string()) {
+            // O(1) subpackage & class lookup via pre-indexed maps!
+            if let Some(subs) = w.index.subpackages.get(&p) {
+                for seg in subs {
+                    if text::matches(seg, c.prefix) {
                         it.push(format!("p:{seg}"), json!({"label": seg, "kind": K_MODULE, "sortText": format!("6{seg}"), "textEdit": {"range": c.edit_range, "newText": seg}}));
                     }
                 }
             }
-            for b in w.index.classes.keys() {
-                if let Some(rest) = b.strip_prefix(&pre) {
-                    if !rest.contains(['.', '$']) && text::matches(rest, c.prefix) {
+            if let Some(classes) = w.index.by_package.get(&p) {
+                for b in classes {
+                    let simple = model::simple_name(b);
+                    if text::matches(simple, c.prefix) {
                         it.push(format!("t:{b}"), c.type_item(b, false));
                     }
                 }
@@ -534,18 +490,18 @@ fn scope_completion(c: &CompletionCtx, scope: Node, it: &mut Items) {
         }
     }
     let encl = w.enclosing_classes(u, scope);
-    for (i, cls) in encl.iter().enumerate() {
+    for cls in encl.iter() {
         let Some(m) = w.model(cls) else { continue };
         let ty = m.this_type();
-        for (_, f, env) in w.fields_of(&ty) {
+        for (_, f, env) in w.fields_of(&ty).iter() {
             if text::matches(&f.name, c.prefix) {
-                it.push(format!("f:{}", f.name), c.field_item(&f, &env));
+                it.push(format!("f:{}", f.name), c.field_item(f, env));
             }
         }
-        for (owner, x, env) in w.methods_of(&ty) {
+        for (owner, x, env) in w.methods_of(&ty).iter() {
             if text::matches(&x.name, c.prefix) {
-                let key = format!("m:{}({})", x.name, x.params.iter().map(|p| p.subst(&env).display()).collect::<Vec<_>>().join(","));
-                it.push(key, c.method_item(&owner, &x, &env, owner == "java.lang.Object", false));
+                let key = format!("m:{}({})", x.name, x.params.iter().map(|p| p.subst(env).display()).collect::<Vec<_>>().join(","));
+                it.push(key, c.method_item(owner, x, env, owner == "java.lang.Object", false));
             }
         }
         for n in &m.nested {
@@ -554,19 +510,18 @@ fn scope_completion(c: &CompletionCtx, scope: Node, it: &mut Items) {
                 it.push(format!("t:{n}"), c.type_item(n, false));
             }
         }
-        let _ = i;
     }
     for (cls, mem) in &u.ctx.statics {
         let Some(b) = w.index.lookup_dotted(cls) else { continue };
         let ty = Ty::class(&b);
-        for (_, f, env) in w.fields_of(&ty) {
+        for (_, f, env) in w.fields_of(&ty).iter() {
             if acc_has(f.access, ACC_STATIC) && (mem == "*" || *mem == f.name) && text::matches(&f.name, c.prefix) {
-                it.push(format!("f:{}", f.name), c.field_item(&f, &env));
+                it.push(format!("f:{}", f.name), c.field_item(f, env));
             }
         }
-        for (owner, x, env) in w.methods_of(&ty) {
+        for (owner, x, env) in w.methods_of(&ty).iter() {
             if x.is_static() && (mem == "*" || *mem == x.name) && text::matches(&x.name, c.prefix) {
-                it.push(format!("m:{}({})", x.name, x.params.len()), c.method_item(&owner, &x, &env, false, false));
+                it.push(format!("m:{}({})", x.name, x.params.len()), c.method_item(owner, x, env, false, false));
             }
         }
     }
@@ -576,65 +531,75 @@ fn visible_local_names(u: &Unit, n: Node) -> Vec<String> {
     let pos = n.start_byte();
     let mut out = Vec::new();
     let mut cur = Some(n);
-    let mut push = |x: Node| out.push(u.t(x).to_string());
     while let Some(c) = cur {
         match c.kind() {
             "block" | "constructor_body" | "switch_block_statement_group" | "for_statement" => {
-                for s in named_children(c) {
-                    if s.start_byte() >= pos {
-                        break;
-                    }
-                    if s.kind() == "local_variable_declaration" {
-                        for v in named_children(s).into_iter().filter(|v| v.kind() == "variable_declarator") {
-                            if let Some(nn) = field(v, "name") {
-                                push(nn);
+                let mut wc = c.walk();
+                if wc.goto_first_child() {
+                    loop {
+                        let s = wc.node();
+                        if s.is_named() {
+                            if s.start_byte() >= pos {
+                                break;
                             }
+                            if s.kind() == "local_variable_declaration" {
+                                for_each_named(s, |v| {
+                                    if v.kind() == "variable_declarator" {
+                                        if let Some(nn) = field(v, "name") {
+                                            out.push(u.t(nn).to_string());
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        if !wc.goto_next_sibling() {
+                            break;
                         }
                     }
                 }
             }
             "enhanced_for_statement" => {
                 if let Some(nn) = field(c, "name") {
-                    push(nn);
+                    out.push(u.t(nn).to_string());
                 }
             }
             "catch_clause" => {
-                for p in named_children(c).into_iter().filter(|p| p.kind() == "catch_formal_parameter") {
-                    if let Some(nn) = field(p, "name") {
-                        push(nn);
+                for_each_named(c, |p| {
+                    if p.kind() == "catch_formal_parameter" {
+                        if let Some(nn) = field(p, "name") {
+                            out.push(u.t(nn).to_string());
+                        }
                     }
-                }
+                });
             }
             "lambda_expression" => {
                 if let Some(ps) = field(c, "parameters") {
                     if ps.kind() == "identifier" {
-                        push(ps);
+                        out.push(u.t(ps).to_string());
                     } else {
-                        for p in named_children(ps) {
-                            match p.kind() {
-                                "identifier" => push(p),
-                                _ => {
-                                    if let Some(nn) = field(p, "name") {
-                                        push(nn);
-                                    }
+                        for_each_named(ps, |p| match p.kind() {
+                            "identifier" => out.push(u.t(p).to_string()),
+                            _ => {
+                                if let Some(nn) = field(p, "name") {
+                                    out.push(u.t(nn).to_string());
                                 }
                             }
-                        }
+                        });
                     }
                 }
             }
             "method_declaration" | "constructor_declaration" => {
                 if let Some(ps) = field(c, "parameters") {
-                    for p in named_children(ps) {
+                    for_each_named(ps, |p| {
                         let nn = match p.kind() {
                             "formal_parameter" => field(p, "name"),
-                            "spread_parameter" => named_children(p).into_iter().find(|k| k.kind() == "variable_declarator").and_then(|v| field(v, "name")),
+                            "spread_parameter" => find_named(p, |k| k.kind() == "variable_declarator").and_then(|v| field(v, "name")),
                             _ => None,
                         };
                         if let Some(nn) = nn {
-                            push(nn);
+                            out.push(u.t(nn).to_string());
                         }
-                    }
+                    });
                 }
                 break;
             }
@@ -652,37 +617,38 @@ fn type_completion(c: &CompletionCtx, it: &mut Items, annotation: bool) {
     if c.prefix.is_empty() && !annotation {
         return;
     }
-    let mut found: Vec<&String> = Vec::new();
+    let cur_pkg = u.ctx.package.as_str();
+    let mut found: Vec<(bool, u8, usize, &str)> = Vec::new();
     for (simple, bins) in &w.index.by_simple {
         if text::matches(simple, c.prefix) {
-            found.extend(bins.iter());
+            let exact = !simple.starts_with(c.prefix);
+            let slen = simple.len();
+            for b in bins {
+                let pkg = model::package_of(b);
+                let r = if pkg == "java.lang" || pkg == cur_pkg {
+                    0
+                } else if u.single_by_simple.get(simple.as_str()).map_or(false, |x| x == b) {
+                    0
+                } else if matches!(w.index.classes.get(b.as_str()), Some(Loc::Source(_))) {
+                    1
+                } else if pkg.starts_with("java.") {
+                    2
+                } else if pkg.contains("internal") || pkg.starts_with("sun.") || pkg.starts_with("jdk.") || pkg.starts_with("com.sun.") {
+                    5
+                } else {
+                    3
+                };
+                found.push((exact, r, slen, b.as_str()));
+            }
         }
     }
-    let cur_pkg = &u.ctx.package;
-    found.sort_by_key(|b| {
-        let s = model::simple_name(b);
-        let exact = !s.starts_with(c.prefix);
-        let pkg = model::package_of(b);
-        let r = if pkg == "java.lang" || pkg == cur_pkg {
-            0
-        } else if u.ctx.single.iter().any(|x| x == *b) {
-            0
-        } else if matches!(w.index.classes.get(*b), Some(Loc::Source(_))) {
-            1
-        } else if pkg.starts_with("java.") {
-            2
-        } else if pkg.contains("internal") || pkg.starts_with("sun.") || pkg.starts_with("jdk.") || pkg.starts_with("com.sun.") {
-            5
-        } else {
-            3
-        };
-        (exact, r, s.len(), (*b).clone())
-    });
     if found.len() > 80 {
+        found.select_nth_unstable(80);
         found.truncate(80);
         it.incomplete = true;
     }
-    for b in found {
+    found.sort_unstable();
+    for (_, _, _, b) in found {
         let import = needs_import(w, u, b);
         it.push(format!("t:{b}"), c.type_item(b, import));
     }
@@ -724,7 +690,7 @@ pub fn signature(w: &World, sym: &Sym) -> String {
         }
         Sym::Method { owner, method, env, .. } => {
             let params = (0..method.params.len()).map(|i| method.param_label(i, env)).collect::<Vec<_>>().join(", ");
-            let tp = if method.tparams.is_empty() { String::new() } else { format!("<{}> ", method.tparams.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>().join(", ")) };
+            let tp = if method.tparams.is_empty() { String::new() } else { format!("<{}> ", method.tparams.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>().join(", ")) };
             let lombok = method.lombok.map(|l| format!("// generated by Lombok @{l}\n")).unwrap_or_default();
             if method.is_ctor() {
                 format!("{lombok}{}{}({params})", mods_text(method.access, false), model::dotted(owner))
@@ -741,7 +707,7 @@ pub fn signature(w: &World, sym: &Sym) -> String {
                 Some(Kind::Annotation) => "@interface",
                 _ => "class",
             };
-            let tp = m.as_ref().filter(|m| !m.tparams.is_empty()).map(|m| format!("<{}>", m.tparams.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>().join(", "))).unwrap_or_default();
+            let tp = m.as_ref().filter(|m| !m.tparams.is_empty()).map(|m| format!("<{}>", m.tparams.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>().join(", "))).unwrap_or_default();
             let mut s = format!("{}{kind} {}{tp}", m.as_ref().map(|m| mods_text(m.access & !ACC_STATIC, false)).unwrap_or_default(), model::dotted(b));
             if let Some(m) = &m {
                 if let Some(sup) = m.sup.as_ref().filter(|s| s.class_name() != Some("java.lang.Object") && m.kind == Kind::Class) {
@@ -791,14 +757,15 @@ pub fn locate(w: &World, sym: &Sym) -> Option<Located> {
         }
     };
     let path = external_source(w, &owner)?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    let unit = Rc::new(Unit::new(path.clone(), text::path_to_uri(&path), text, 0));
+    let unit = w.external_unit(&path)?;
     let cls = find_type_decl(&unit, &owner)?;
     let target = match member {
         None => cls,
         Some((name, arity, is_field)) => find_member(&unit, cls, name, arity, is_field).unwrap_or(cls),
     };
-    let name = field(target, "name").or_else(|| named_children(target).into_iter().find(|k| k.kind() == "variable_declarator").and_then(|v| field(v, "name"))).unwrap_or(target);
+    let name = field(target, "name")
+        .or_else(|| find_named(target, |k| k.kind() == "variable_declarator").and_then(|v| field(v, "name")))
+        .unwrap_or(target);
     let doc = syntax::javadoc(target, &unit.text);
     Some(Located { path, start: name.start_byte(), end: name.end_byte(), doc, unit: Some(unit.clone()) })
 }
@@ -806,21 +773,25 @@ pub fn locate(w: &World, sym: &Sym) -> Option<Located> {
 fn find_member<'t>(u: &'t Unit, cls: Node<'t>, name: &str, arity: Option<usize>, is_field: bool) -> Option<Node<'t>> {
     let body = field(cls, "body")?;
     let mut members = Vec::new();
-    for c in named_children(body) {
+    for_each_named(body, |c| {
         if c.kind() == "enum_body_declarations" {
-            members.extend(named_children(c));
+            for_each_named(c, |x| members.push(x));
         } else {
             members.push(c);
         }
-    }
+    });
     let mut fallback = None;
     for c in members {
         match c.kind() {
             "field_declaration" | "constant_declaration" if is_field => {
-                for v in named_children(c).into_iter().filter(|v| v.kind() == "variable_declarator") {
-                    if field(v, "name").map_or(false, |n| u.t(n) == name) {
-                        return Some(c);
+                let mut found = false;
+                for_each_named(c, |v| {
+                    if !found && v.kind() == "variable_declarator" && field(v, "name").map_or(false, |n| u.t(n) == name) {
+                        found = true;
                     }
+                });
+                if found {
+                    return Some(c);
                 }
             }
             "enum_constant" if is_field => {
@@ -830,7 +801,14 @@ fn find_member<'t>(u: &'t Unit, cls: Node<'t>, name: &str, arity: Option<usize>,
             }
             "method_declaration" | "constructor_declaration" if !is_field => {
                 if field(c, "name").map_or(false, |n| u.t(n) == name) {
-                    let n_params = field(c, "parameters").map_or(0, |p| named_children(p).iter().filter(|k| k.kind() != "receiver_parameter").count());
+                    let mut n_params = 0usize;
+                    if let Some(p) = field(c, "parameters") {
+                        for_each_named(p, |k| {
+                            if k.kind() != "receiver_parameter" {
+                                n_params += 1;
+                            }
+                        });
+                    }
                     if arity.map_or(true, |a| a == n_params) {
                         return Some(c);
                     }
@@ -857,20 +835,27 @@ fn from_decl(w: &World, path: &PathBuf, start: usize, end: usize) -> Option<Loca
 }
 
 /// Extracts the source file of a library class into the cache, once.
+/// Uses a cached src.zip central-directory index so JDK hover/definition never re-scans src.zip!
 fn external_source(w: &World, bin: &str) -> Option<PathBuf> {
     let top = bin.split('$').next()?;
     let rel = format!("{}.java", top.replace('.', "/"));
-    let (container, entry_name) = match w.index.classes.get(top)? {
+    let (container, entry_name, direct_entry) = match w.index.classes.get(top)? {
         Loc::CtSym(_) => {
             let src = w.src_zip.clone()?;
-            let mut name = None;
-            let suffix = format!("/{rel}");
-            let _ = crate::zip::for_each(&src, |n, _| {
-                if name.is_none() && n.ends_with(&suffix) {
-                    name = Some(n.to_string());
-                }
+            let mut idx_ref = w.src_zip_index.borrow_mut();
+            let idx = idx_ref.get_or_insert_with(|| {
+                let mut map = fx_map_cap(16_384);
+                let _ = crate::zip::for_each(&src, |n, e| {
+                    if let Some((_, after_mod)) = n.split_once('/') {
+                        if after_mod.ends_with(".java") {
+                            map.entry(after_mod.to_string()).or_insert_with(|| (n.to_string(), e));
+                        }
+                    }
+                });
+                map
             });
-            (src, name?)
+            let (name, entry) = idx.get(&rel).cloned()?;
+            (src, name, Some(entry))
         }
         Loc::Jar(..) => {
             let jar = w.index.jar_of(top)?;
@@ -879,13 +864,16 @@ fn external_source(w: &World, bin: &str) -> Option<PathBuf> {
             if !sources.is_file() {
                 return None;
             }
-            (sources, rel.clone())
+            (sources, rel, None)
         }
         _ => return None,
     };
     let dest = w.src_cache.join(text::hash_hex(&text::key(&container))).join(&entry_name);
     if !dest.is_file() {
-        let bytes = crate::zip::read_named(&container, &entry_name).ok()??;
+        let bytes = match direct_entry {
+            Some(e) => crate::zip::read(&container, e).ok()?,
+            None => crate::zip::read_named(&container, &entry_name).ok()??,
+        };
         std::fs::create_dir_all(dest.parent()?).ok()?;
         std::fs::write(&dest, bytes).ok()?;
     }
@@ -929,7 +917,8 @@ fn is_declaration(n: Node) -> bool {
     is_name && (syntax::is_type_decl(p.kind()) || matches!(p.kind(), "method_declaration" | "constructor_declaration" | "variable_declarator" | "enum_constant" | "formal_parameter"))
 }
 
-/// Every place the symbol at `off` is used: (uri, unit, start, end).
+/// Every place the symbol at `off` is used: (unit, start, end).
+/// Scans candidate files in parallel and jumps directly to word offsets instead of walking entire ASTs!
 pub fn references(w: &World, u: &Rc<Unit>, off: usize, include_decl: bool) -> Option<Vec<(Rc<Unit>, usize, usize)>> {
     let n = ident_at(u, off)?;
     let sym = w.sym_of_ident(u, n)?;
@@ -944,6 +933,7 @@ pub fn references(w: &World, u: &Rc<Unit>, off: usize, include_decl: bool) -> Op
         Sym::Local { .. } => vec![u.clone()],
         _ => {
             let mut v = Vec::new();
+            let mut to_read: Vec<(u32, &PathBuf)> = Vec::new();
             for id in 0..w.index.files.len() as u32 {
                 let path = &w.index.files[id as usize];
                 if let Some(open) = w.docs.get(&text::key(path)) {
@@ -952,9 +942,49 @@ pub fn references(w: &World, u: &Rc<Unit>, off: usize, include_decl: bool) -> Op
                     }
                     continue;
                 }
-                let Ok(t) = std::fs::read_to_string(path) else { continue };
-                if text::contains_word(&t, &name) {
-                    if let Some(unit) = w.unit_of_file(id) {
+                if let Some(cached) = w.cached_disk_unit(id) {
+                    if text::contains_word(&cached.text, &name) {
+                        v.push(cached);
+                    }
+                    continue;
+                }
+                to_read.push((id, path));
+            }
+            if !to_read.is_empty() {
+                let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(12).min(to_read.len());
+                let chunk_sz = (to_read.len() + threads - 1) / threads;
+                let word = name.as_str();
+                let matched: Vec<(u32, String)> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(threads);
+                    for chunk in to_read.chunks(chunk_sz) {
+                        handles.push(s.spawn(move || {
+                            let mut local = Vec::new();
+                            for &(id, path) in chunk {
+                                if let Ok(t) = std::fs::read_to_string(path) {
+                                    if text::contains_word(&t, word) {
+                                        local.push((id, t));
+                                    }
+                                }
+                            }
+                            local
+                        }));
+                    }
+                    let mut all = Vec::new();
+                    for h in handles {
+                        if let Ok(part) = h.join() {
+                            all.extend(part);
+                        }
+                    }
+                    all
+                });
+                for (id, t) in matched {
+                    let path = &w.index.files[id as usize];
+                    // Reuse cached disk_unit if present, else parse directly from `t` (no second disk read!)
+                    if let Some(existing) = w.unit_of_file(id).filter(|eu| eu.text == t) {
+                        v.push(existing);
+                    } else {
+                        let unit = Rc::new(Unit::new(path.clone(), text::path_to_uri(path), t, 0));
+                        w.cache_disk_unit(id, unit.clone());
                         v.push(unit);
                     }
                 }
@@ -963,22 +993,21 @@ pub fn references(w: &World, u: &Rc<Unit>, off: usize, include_decl: bool) -> Op
         }
     };
     for unit in units {
-        let mut stack = vec![unit.root()];
-        while let Some(x) = stack.pop() {
-            if matches!(x.kind(), "identifier" | "type_identifier") && unit.t(x) == name {
-                if !include_decl && is_declaration(x) {
-                    continue;
-                }
-                if let Some(s) = w.sym_of_ident(&unit, x) {
-                    if same_symbol(w, &sym, &s) {
-                        out.push((unit.clone(), x.start_byte(), x.end_byte()));
-                    }
-                }
-                continue;
+        // Jump directly to byte offsets where `name` appears as a whole identifier!
+        text::for_each_word(&unit.text, &name, |s, e| {
+            let Some(x) = unit.root().descendant_for_byte_range(s, e) else { return };
+            if x.start_byte() != s || x.end_byte() != e || !matches!(x.kind(), "identifier" | "type_identifier") {
+                return;
             }
-            let mut c = x.walk();
-            stack.extend(x.children(&mut c));
-        }
+            if !include_decl && is_declaration(x) {
+                return;
+            }
+            if let Some(sym2) = w.sym_of_ident(&unit, x) {
+                if same_symbol(w, &sym, &sym2) {
+                    out.push((unit.clone(), s, e));
+                }
+            }
+        });
     }
     Some(out)
 }
@@ -1013,19 +1042,17 @@ pub fn highlights(w: &World, u: &Rc<Unit>, off: usize) -> Value {
     let name = u.t(n);
     let Some(sym) = w.sym_of_ident(u, n) else { return json!([]) };
     let mut out = Vec::new();
-    let mut stack = vec![u.root()];
-    while let Some(x) = stack.pop() {
-        if matches!(x.kind(), "identifier" | "type_identifier") && u.t(x) == name {
-            if let Some(s) = w.sym_of_ident(u, x) {
-                if same_symbol(w, &sym, &s) {
-                    out.push(json!({"range": range(u, x.start_byte(), x.end_byte()), "kind": if is_declaration(x) { 3 } else { 2 }}));
-                }
-            }
-            continue;
+    text::for_each_word(&u.text, name, |s, e| {
+        let Some(x) = u.root().descendant_for_byte_range(s, e) else { return };
+        if x.start_byte() != s || x.end_byte() != e || !matches!(x.kind(), "identifier" | "type_identifier") {
+            return;
         }
-        let mut c = x.walk();
-        stack.extend(x.children(&mut c));
-    }
+        if let Some(s2) = w.sym_of_ident(u, x) {
+            if same_symbol(w, &sym, &s2) {
+                out.push(json!({"range": range(u, s, e), "kind": if is_declaration(x) { 3 } else { 2 }}));
+            }
+        }
+    });
     Value::Array(out)
 }
 
@@ -1035,13 +1062,13 @@ pub fn document_symbols(u: &Unit) -> Value {
     fn members(u: &Unit, body: Node) -> Vec<Value> {
         let mut out = Vec::new();
         let mut list = Vec::new();
-        for c in named_children(body) {
+        for_each_named(body, |c| {
             if c.kind() == "enum_body_declarations" {
-                list.extend(named_children(c));
+                for_each_named(c, |x| list.push(x));
             } else {
                 list.push(c);
             }
-        }
+        });
         for c in list {
             match c.kind() {
                 k if syntax::is_type_decl(k) => {
@@ -1052,17 +1079,19 @@ pub fn document_symbols(u: &Unit) -> Value {
                 "method_declaration" | "constructor_declaration" | "annotation_type_element_declaration" => {
                     let Some(n) = field(c, "name") else { continue };
                     let params = field(c, "parameters").map(|p| syntax::compact_spaces(u.t(p))).unwrap_or_else(|| "()".into());
-                    let ret = field(c, "type").map(|t| u.t(t).to_string()).unwrap_or_default();
+                    let ret = field(c, "type").map(|t| u.t(t)).unwrap_or("");
                     let kind = if c.kind() == "constructor_declaration" { 9 } else { 6 };
-                    out.push(sym(u, &format!("{}{params}", u.t(n)), kind, c, n, &ret, vec![]));
+                    out.push(sym(u, &format!("{}{params}", u.t(n)), kind, c, n, ret, vec![]));
                 }
                 "field_declaration" | "constant_declaration" => {
-                    let ty = field(c, "type").map(|t| u.t(t).to_string()).unwrap_or_default();
-                    for v in named_children(c).into_iter().filter(|v| v.kind() == "variable_declarator") {
-                        if let Some(n) = field(v, "name") {
-                            out.push(sym(u, u.t(n), 8, c, n, &ty, vec![]));
+                    let ty = field(c, "type").map(|t| u.t(t)).unwrap_or("");
+                    for_each_named(c, |v| {
+                        if v.kind() == "variable_declarator" {
+                            if let Some(n) = field(v, "name") {
+                                out.push(sym(u, u.t(n), 8, c, n, ty, vec![]));
+                            }
                         }
-                    }
+                    });
                 }
                 "enum_constant" => {
                     if let Some(n) = field(c, "name") {
@@ -1085,11 +1114,11 @@ pub fn document_symbols(u: &Unit) -> Value {
         let mut children = Vec::new();
         if c.kind() == "record_declaration" {
             if let Some(ps) = field(c, "parameters") {
-                for p in named_children(ps) {
+                for_each_named(ps, |p| {
                     if let Some(pn) = field(p, "name") {
-                        children.push(sym(u, u.t(pn), 8, p, pn, &field(p, "type").map(|t| u.t(t).to_string()).unwrap_or_default(), vec![]));
+                        children.push(sym(u, u.t(pn), 8, p, pn, field(p, "type").map(|t| u.t(t)).unwrap_or(""), vec![]));
                     }
-                }
+                });
             }
         }
         if let Some(b) = field(c, "body") {
@@ -1100,21 +1129,36 @@ pub fn document_symbols(u: &Unit) -> Value {
     fn sym(u: &Unit, name: &str, kind: u32, full: Node, sel: Node, detail: &str, children: Vec<Value>) -> Value {
         json!({"name": name, "kind": kind, "detail": detail, "range": range(u, full.start_byte(), full.end_byte()), "selectionRange": range(u, sel.start_byte(), sel.end_byte()), "children": children})
     }
-    Value::Array(named_children(u.root()).into_iter().filter(|c| syntax::is_type_decl(c.kind())).filter_map(|c| type_symbol(u, c)).collect())
+    let mut out = Vec::new();
+    for_each_named(u.root(), |c| {
+        if syntax::is_type_decl(c.kind()) {
+            if let Some(s) = type_symbol(u, c) {
+                out.push(s);
+            }
+        }
+    });
+    Value::Array(out)
 }
 
 pub fn workspace_symbols(w: &World, query: &str) -> Value {
     let mut out = Vec::new();
-    let mut names: Vec<(&String, u32)> = w.index.classes.iter().filter_map(|(b, l)| if let Loc::Source(id) = l { Some((b, *id)) } else { None }).collect();
-    names.sort();
+    let q_lower = query.to_lowercase();
+    // Iterate only project source classes instead of all 30,000+ JDK/jar classes!
+    let mut names: Vec<(&str, u32)> = Vec::new();
+    for (id, classes) in w.index.file_classes.iter().enumerate() {
+        for b in classes {
+            let simple = model::simple_name(b);
+            if text::matches(simple, query) || simple.to_lowercase().contains(&q_lower) {
+                names.push((b.as_str(), id as u32));
+            }
+        }
+    }
+    names.sort_unstable();
     for (b, id) in names {
         if out.len() >= 100 {
             break;
         }
         let simple = model::simple_name(b);
-        if !text::matches(simple, query) && !simple.to_lowercase().contains(&query.to_lowercase()) {
-            continue;
-        }
         let Some(unit) = w.unit_of_file(id) else { continue };
         let Some(node) = find_type_decl(&unit, b) else { continue };
         let n = field(node, "name").unwrap_or(node);
@@ -1136,7 +1180,6 @@ pub fn workspace_symbols(w: &World, query: &str) -> Value {
 // ------------------------------------------------------------------ signature help
 
 pub fn signature_help(w: &World, u: &Unit, off: usize) -> Value {
-    // find the unmatched `(` before the cursor and count the commas at its level
     let b = u.text.as_bytes();
     let mut depth = 0i32;
     let mut commas = 0;
@@ -1181,11 +1224,11 @@ pub fn signature_help(w: &World, u: &Unit, off: usize) -> Value {
         k -= 1;
     }
     let before_word = u.text[..k].trim_end();
-    let methods: Vec<(String, Method, crate::analysis::Env)> = if before_word.ends_with("new") && !text::is_ident_char(before_word[..before_word.len() - 3].chars().next_back().unwrap_or(' ')) {
+    let methods: Rc<Vec<MethodEntry>> = if before_word.ends_with("new") && !text::is_ident_char(before_word[..before_word.len() - 3].chars().next_back().unwrap_or(' ')) {
         let Some(node) = u.root().descendant_for_byte_range(ns, ne) else { return Value::Null };
         match w.ty_of_type(u, node) {
-            Ty::Class(c, _) => w.constructors_of(&c).into_iter().map(|m| (c.clone(), m, Default::default())).collect(),
-            _ => vec![],
+            Ty::Class(c, _) => Rc::new(w.constructors_of(&c).into_iter().map(|m| (c.clone(), m, w.empty_env.clone())).collect()),
+            _ => Rc::new(vec![]),
         }
     } else if k > 0 && b[k - 1] == b'.' {
         let Some(recv) = w.receiver_before(u, k - 1) else { return Value::Null };
@@ -1194,20 +1237,20 @@ pub fn signature_help(w: &World, u: &Unit, off: usize) -> Value {
             ExprTy::Type(c) => Ty::class(&c),
             _ => return Value::Null,
         };
-        w.methods_of(&ty).into_iter().filter(|(_, m, _)| m.name == name).collect()
+        w.find_methods_named(&ty, name, false)
     } else {
         let Some(node) = u.root().descendant_for_byte_range(ns, ne) else { return Value::Null };
-        let mut found = Vec::new();
-        for c in w.enclosing_classes(u, node) {
-            if let Some(m) = w.model(&c) {
-                found = w.methods_of(&m.this_type()).into_iter().filter(|(_, m, _)| m.name == name).collect();
+        let mut found: Rc<Vec<MethodEntry>> = Rc::new(Vec::new());
+        for c in w.enclosing_classes(u, node).iter() {
+            if let Some(m) = w.model(c) {
+                found = w.find_methods_named(&m.this_type(), name, false);
                 if !found.is_empty() {
                     break;
                 }
                 if name == "this" || name == "super" {
                     let target = if name == "this" { Some(c.clone()) } else { m.sup.as_ref().and_then(|s| s.class_name().map(String::from)) };
                     if let Some(t) = target {
-                        found = w.constructors_of(&t).into_iter().map(|x| (t.clone(), x, Default::default())).collect();
+                        found = Rc::new(w.constructors_of(&t).into_iter().map(|x| (t.clone(), x, w.empty_env.clone())).collect());
                     }
                     break;
                 }
@@ -1221,7 +1264,7 @@ pub fn signature_help(w: &World, u: &Unit, off: usize) -> Value {
     let mut sigs = Vec::new();
     let mut active_sig = None;
     for (i, (owner, m, env)) in methods.iter().enumerate() {
-        let shown = if m.is_ctor() { model::simple_name(owner).to_string() } else { m.name.clone() };
+        let shown = if m.is_ctor() { model::simple_name(owner) } else { m.name.as_str() };
         let mut label = format!("{shown}(");
         let mut params = Vec::new();
         for j in 0..m.params.len() {
@@ -1229,15 +1272,16 @@ pub fn signature_help(w: &World, u: &Unit, off: usize) -> Value {
                 label.push_str(", ");
             }
             let pl = m.param_label(j, env);
-            let s = label.encode_utf16().count();
+            let s = if label.is_ascii() { label.len() } else { label.encode_utf16().count() };
             label.push_str(&pl);
-            params.push(json!({"label": [s, label.encode_utf16().count()]}));
+            let e = if label.is_ascii() { label.len() } else { label.encode_utf16().count() };
+            params.push(json!({"label": [s, e]}));
         }
         label.push(')');
         if !m.is_ctor() {
             label.push_str(&format!(" : {}", m.ret.subst(env).display()));
         }
-        if active_sig.is_none() && (m.params.len() > commas || (m.varargs && m.params.len() > 0)) {
+        if active_sig.is_none() && (m.params.len() > commas || (m.varargs && !m.params.is_empty())) {
             active_sig = Some(i);
         }
         sigs.push(json!({"label": label, "parameters": params}));

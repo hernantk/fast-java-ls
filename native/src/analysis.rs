@@ -2,17 +2,503 @@
 //! expression types, generic substitution, and the symbol under a position.
 
 use crate::classfile::{self, ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC};
+use crate::fast::{fx_map, fx_map_cap, fx_set, fx_set_cap, FxHashMap, FxHashSet};
 use crate::index::{Index, Loc};
 use crate::model::{self, ClassModel, Decl, Field, Kind, Method, Ty};
-use crate::syntax::{self, field, named_children, text, FileCtx};
+use crate::syntax::{self, field, find_named, first_named, for_each_named, has_child_kind, named_children, text, FileCtx};
 use crate::text::Lines;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use tree_sitter::{Node, Tree};
 
-pub type Env = HashMap<String, Ty>;
+pub type Env = FxHashMap<String, Ty>;
+pub type Hierarchy = Vec<(Rc<ClassModel>, Rc<Env>)>;
+pub type FieldEntry = (String, Rc<Field>, Rc<Env>);
+pub type MethodEntry = (String, Rc<Method>, Rc<Env>);
+
+/// Type declaration scope collected once via O(N) TreeCursor walk (eliminates `Node::parent()`!).
+#[derive(Clone, Debug)]
+pub struct TypeScope {
+    pub node_id: usize,
+    pub start: usize,
+    pub end: usize,
+    pub bin: String,
+    pub simple: String,
+    pub is_local: bool,
+}
+
+/// Generic type-parameter scope collected once per Unit.
+#[derive(Clone, Debug)]
+pub struct TypeParamScope {
+    pub start: usize,
+    pub end: usize,
+    pub names: Vec<String>,
+}
+
+/// Local variable / parameter / lambda / pattern declaration collected once per Unit.
+#[derive(Clone, Copy, Debug)]
+pub enum LocalKind {
+    VarDecl { decl_start: usize, decl_end: usize, declarator_start: usize, declarator_end: usize, is_var: bool, dims: usize },
+    FormalParam { param_start: usize, param_end: usize, is_spread: bool, dims: usize },
+    EnhancedFor { stmt_start: usize, stmt_end: usize },
+    CatchParam { param_start: usize, param_end: usize },
+    Resource { res_start: usize, res_end: usize },
+    LambdaParam { lambda_start: usize, lambda_end: usize, index: usize, has_type: bool, param_start: usize, param_end: usize },
+    Pattern { type_start: usize, type_end: usize },
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalDecl {
+    pub name_start: usize,
+    pub name_end: usize,
+    pub vis_start: usize,
+    pub vis_end: usize,
+    pub owner_body: (usize, usize),
+    pub is_pattern: bool,
+    pub kind: LocalKind,
+}
+
+/// Single-pass O(N) TreeCursor scope index for a `Unit`.
+/// Eliminates all expensive O(depth²) `tree_sitter::Node::parent()` walks!
+pub struct UnitScopeIndex {
+    pub type_scopes: Vec<TypeScope>,
+    pub has_local_types: bool,
+    pub type_param_scopes: Vec<TypeParamScope>,
+    pub anon_bodies: Vec<(usize, usize)>,
+    pub body_ranges: Vec<(usize, usize)>,
+    pub locals_by_name: FxHashMap<String, Vec<LocalDecl>>,
+}
+
+impl UnitScopeIndex {
+    pub fn build(root: Node, src: &str, package: &str) -> UnitScopeIndex {
+        let mut idx = UnitScopeIndex {
+            type_scopes: Vec::with_capacity(4),
+            has_local_types: false,
+            type_param_scopes: Vec::new(),
+            anon_bodies: Vec::new(),
+            body_ranges: Vec::with_capacity(4),
+            locals_by_name: fx_map_cap(32),
+        };
+        let mut type_stack: Vec<String> = Vec::new();
+        let mut body_stack: Vec<(usize, usize)> = vec![(0, usize::MAX)];
+        let mut block_stack: Vec<(usize, usize)> = vec![(root.start_byte(), root.end_byte())];
+        let mut method_body_stack: Vec<Option<(usize, usize)>> = Vec::new();
+        Self::walk(root, "", src, package, &mut type_stack, &mut body_stack, &mut block_stack, &mut method_body_stack, &mut idx);
+        idx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        n: Node,
+        parent_kind: &str,
+        src: &str,
+        package: &str,
+        type_stack: &mut Vec<String>,
+        body_stack: &mut Vec<(usize, usize)>,
+        block_stack: &mut Vec<(usize, usize)>,
+        method_body_stack: &mut Vec<Option<(usize, usize)>>,
+        idx: &mut UnitScopeIndex,
+    ) {
+        let kind = n.kind();
+        if matches!(kind, "import_declaration" | "package_declaration" | "line_comment" | "block_comment") {
+            return;
+        }
+        let owner_body = *body_stack.last().unwrap();
+
+        // 1. Type parameters on any declaration
+        if let Some(tp) = field(n, "type_parameters") {
+            let mut names = Vec::new();
+            for_each_named(tp, |p| {
+                if p.kind() == "type_parameter" {
+                    if let Some(k) = first_named(p) {
+                        names.push(text(k, src).to_string());
+                    }
+                }
+            });
+            if !names.is_empty() {
+                idx.type_param_scopes.push(TypeParamScope { start: n.start_byte(), end: n.end_byte(), names });
+            }
+        }
+
+        // 2. Type declarations
+        let mut pushed_type = false;
+        if syntax::is_type_decl(kind) {
+            if let Some(name_n) = field(n, "name") {
+                let simple = text(name_n, src);
+                let is_local = !matches!(parent_kind, "" | "program" | "class_body" | "interface_body" | "enum_body" | "enum_body_declarations" | "annotation_type_body");
+                let bin = match type_stack.last() {
+                    None => {
+                        if package.is_empty() {
+                            simple.to_string()
+                        } else {
+                            format!("{package}.{simple}")
+                        }
+                    }
+                    Some(prev) if is_local => format!("{prev}${simple}#{}", n.start_byte()),
+                    Some(prev) => format!("{prev}${simple}"),
+                };
+                if is_local {
+                    idx.has_local_types = true;
+                }
+                idx.type_scopes.push(TypeScope {
+                    node_id: n.id(),
+                    start: n.start_byte(),
+                    end: n.end_byte(),
+                    bin: bin.clone(),
+                    simple: simple.to_string(),
+                    is_local,
+                });
+                type_stack.push(bin);
+                pushed_type = true;
+            }
+        }
+
+        // 3. Class/interface/enum bodies & anonymous class bodies
+        let mut pushed_body = false;
+        if matches!(kind, "class_body" | "interface_body" | "enum_body") {
+            let r = (n.start_byte(), n.end_byte());
+            idx.body_ranges.push(r);
+            body_stack.push(r);
+            pushed_body = true;
+            if kind == "class_body" && matches!(parent_kind, "object_creation_expression" | "enum_constant") {
+                idx.anon_bodies.push(r);
+            }
+        }
+
+        // 4. Lexical blocks for local variables
+        let mut pushed_block = false;
+        if matches!(kind, "block" | "constructor_body" | "switch_block_statement_group" | "for_statement") {
+            block_stack.push((n.start_byte(), n.end_byte()));
+            pushed_block = true;
+        }
+
+        // 5. Method/constructor body scope for pattern variables + formal parameters
+        let mut pushed_mbody = false;
+        match kind {
+            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration" => {
+                let mb = field(n, "body").map(|b| (b.start_byte(), b.end_byte()));
+                method_body_stack.push(mb);
+                pushed_mbody = true;
+                if let Some(ps) = field(n, "parameters") {
+                    for_each_named(ps, |p| match p.kind() {
+                        "formal_parameter" => {
+                            if let Some(nn) = field(p, "name") {
+                                let dims = field(p, "dimensions").map_or(0, |x| text(x, src).matches('[').count());
+                                idx.locals_by_name.entry(text(nn, src).to_string()).or_default().push(LocalDecl {
+                                    name_start: nn.start_byte(),
+                                    name_end: nn.end_byte(),
+                                    vis_start: n.start_byte(),
+                                    vis_end: n.end_byte(),
+                                    owner_body,
+                                    is_pattern: false,
+                                    kind: LocalKind::FormalParam { param_start: p.start_byte(), param_end: p.end_byte(), is_spread: false, dims },
+                                });
+                            }
+                        }
+                        "spread_parameter" => {
+                            if let Some(nn) = find_named(p, |k| k.kind() == "variable_declarator").and_then(|v| field(v, "name")) {
+                                idx.locals_by_name.entry(text(nn, src).to_string()).or_default().push(LocalDecl {
+                                    name_start: nn.start_byte(),
+                                    name_end: nn.end_byte(),
+                                    vis_start: n.start_byte(),
+                                    vis_end: n.end_byte(),
+                                    owner_body,
+                                    is_pattern: false,
+                                    kind: LocalKind::FormalParam { param_start: p.start_byte(), param_end: p.end_byte(), is_spread: true, dims: 0 },
+                                });
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+            }
+            "local_variable_declaration" => {
+                let is_var = field(n, "type").map_or(false, |t| text(t, src) == "var");
+                let enclosing_end = block_stack.last().map_or(n.end_byte(), |b| b.1);
+                let is_for_init = parent_kind == "for_statement";
+                for_each_named(n, |v| {
+                    if v.kind() == "variable_declarator" {
+                        if let Some(nn) = field(v, "name") {
+                            let dims = field(v, "dimensions").map_or(0, |x| text(x, src).matches('[').count());
+                            let vis_start = if is_for_init { n.end_byte() } else { nn.start_byte() + 1 };
+                            idx.locals_by_name.entry(text(nn, src).to_string()).or_default().push(LocalDecl {
+                                name_start: nn.start_byte(),
+                                name_end: nn.end_byte(),
+                                vis_start,
+                                vis_end: enclosing_end,
+                                owner_body,
+                                is_pattern: false,
+                                kind: LocalKind::VarDecl {
+                                    decl_start: n.start_byte(),
+                                    decl_end: n.end_byte(),
+                                    declarator_start: v.start_byte(),
+                                    declarator_end: v.end_byte(),
+                                    is_var,
+                                    dims,
+                                },
+                            });
+                        }
+                    }
+                });
+            }
+            "enhanced_for_statement" => {
+                if let Some(nn) = field(n, "name") {
+                    idx.locals_by_name.entry(text(nn, src).to_string()).or_default().push(LocalDecl {
+                        name_start: nn.start_byte(),
+                        name_end: nn.end_byte(),
+                        vis_start: n.start_byte(),
+                        vis_end: n.end_byte(),
+                        owner_body,
+                        is_pattern: false,
+                        kind: LocalKind::EnhancedFor { stmt_start: n.start_byte(), stmt_end: n.end_byte() },
+                    });
+                }
+            }
+            "catch_clause" => {
+                for_each_named(n, |p| {
+                    if p.kind() == "catch_formal_parameter" {
+                        if let Some(nn) = field(p, "name") {
+                            idx.locals_by_name.entry(text(nn, src).to_string()).or_default().push(LocalDecl {
+                                name_start: nn.start_byte(),
+                                name_end: nn.end_byte(),
+                                vis_start: n.start_byte(),
+                                vis_end: n.end_byte(),
+                                owner_body,
+                                is_pattern: false,
+                                kind: LocalKind::CatchParam { param_start: p.start_byte(), param_end: p.end_byte() },
+                            });
+                        }
+                    }
+                });
+            }
+            "try_with_resources_statement" => {
+                if let Some(rs) = field(n, "resources") {
+                    for_each_named(rs, |r| {
+                        if let Some(nn) = field(r, "name") {
+                            idx.locals_by_name.entry(text(nn, src).to_string()).or_default().push(LocalDecl {
+                                name_start: nn.start_byte(),
+                                name_end: nn.end_byte(),
+                                vis_start: r.start_byte() + 1,
+                                vis_end: n.end_byte(),
+                                owner_body,
+                                is_pattern: false,
+                                kind: LocalKind::Resource { res_start: r.start_byte(), res_end: r.end_byte() },
+                            });
+                        }
+                    });
+                }
+            }
+            "lambda_expression" => {
+                if let Some(ps) = field(n, "parameters") {
+                    if ps.kind() == "identifier" {
+                        idx.locals_by_name.entry(text(ps, src).to_string()).or_default().push(LocalDecl {
+                            name_start: ps.start_byte(),
+                            name_end: ps.end_byte(),
+                            vis_start: n.start_byte(),
+                            vis_end: n.end_byte(),
+                            owner_body,
+                            is_pattern: false,
+                            kind: LocalKind::LambdaParam {
+                                lambda_start: n.start_byte(),
+                                lambda_end: n.end_byte(),
+                                index: 0,
+                                has_type: false,
+                                param_start: ps.start_byte(),
+                                param_end: ps.end_byte(),
+                            },
+                        });
+                    } else {
+                        let mut pi = 0usize;
+                        for_each_named(ps, |p| {
+                            let (nn, has_type) = match p.kind() {
+                                "identifier" => (Some(p), false),
+                                "formal_parameter" => (field(p, "name"), field(p, "type").is_some()),
+                                _ => (None, false),
+                            };
+                            if let Some(nn) = nn {
+                                idx.locals_by_name.entry(text(nn, src).to_string()).or_default().push(LocalDecl {
+                                    name_start: nn.start_byte(),
+                                    name_end: nn.end_byte(),
+                                    vis_start: n.start_byte(),
+                                    vis_end: n.end_byte(),
+                                    owner_body,
+                                    is_pattern: false,
+                                    kind: LocalKind::LambdaParam {
+                                        lambda_start: n.start_byte(),
+                                        lambda_end: n.end_byte(),
+                                        index: pi,
+                                        has_type,
+                                        param_start: p.start_byte(),
+                                        param_end: p.end_byte(),
+                                    },
+                                });
+                            }
+                            pi += 1;
+                        });
+                    }
+                }
+            }
+            "instanceof_expression" => {
+                if let (Some(nn), Some(t)) = (field(n, "name"), field(n, "right")) {
+                    if let Some(Some((_, mb_end))) = method_body_stack.last() {
+                        idx.locals_by_name.entry(text(nn, src).to_string()).or_default().push(LocalDecl {
+                            name_start: nn.start_byte(),
+                            name_end: nn.end_byte(),
+                            vis_start: nn.end_byte(),
+                            vis_end: *mb_end,
+                            owner_body,
+                            is_pattern: true,
+                            kind: LocalKind::Pattern { type_start: t.start_byte(), type_end: t.end_byte() },
+                        });
+                    }
+                }
+            }
+            "type_pattern" => {
+                if let (Some(t), Some(nn)) = (first_named(n), syntax::last_named(n)) {
+                    if nn.kind() == "identifier" {
+                        if let Some(Some((_, mb_end))) = method_body_stack.last() {
+                            idx.locals_by_name.entry(text(nn, src).to_string()).or_default().push(LocalDecl {
+                                name_start: nn.start_byte(),
+                                name_end: nn.end_byte(),
+                                vis_start: nn.end_byte(),
+                                vis_end: *mb_end,
+                                owner_body,
+                                is_pattern: true,
+                                kind: LocalKind::Pattern { type_start: t.start_byte(), type_end: t.end_byte() },
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Recurse into named children using stack-based TreeCursor (O(1) per node, ZERO Node::parent()!)
+        let mut c = n.walk();
+        if c.goto_first_child() {
+            loop {
+                let ch = c.node();
+                if ch.is_named() {
+                    Self::walk(ch, kind, src, package, type_stack, body_stack, block_stack, method_body_stack, idx);
+                }
+                if !c.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+
+        if pushed_mbody {
+            method_body_stack.pop();
+        }
+        if pushed_block {
+            block_stack.pop();
+        }
+        if pushed_body {
+            body_stack.pop();
+        }
+        if pushed_type {
+            type_stack.pop();
+        }
+    }
+
+    #[inline]
+    pub fn in_anonymous(&self, pos: usize) -> bool {
+        self.anon_bodies.iter().any(|&(s, e)| s <= pos && pos <= e)
+    }
+
+    #[inline]
+    pub fn innermost_body(&self, pos: usize) -> (usize, usize) {
+        let mut best = (0, usize::MAX);
+        for &(s, e) in &self.body_ranges {
+            if s <= pos && pos <= e && (e - s) < (best.1 - best.0) {
+                best = (s, e);
+            }
+        }
+        best
+    }
+
+    #[inline]
+    pub fn innermost_type_id(&self, pos: usize) -> usize {
+        let mut best_id = 0usize;
+        let mut best_len = usize::MAX;
+        for ts in &self.type_scopes {
+            if ts.start <= pos && pos <= ts.end && (ts.end - ts.start) < best_len {
+                best_id = ts.node_id;
+                best_len = ts.end - ts.start;
+            }
+        }
+        best_id
+    }
+
+    #[inline]
+    pub fn type_var_in_scope(&self, pos: usize, name: &str) -> bool {
+        if self.type_param_scopes.is_empty() {
+            return false;
+        }
+        self.type_param_scopes
+            .iter()
+            .any(|tp| tp.start <= pos && pos <= tp.end && tp.names.iter().any(|v| v == name))
+    }
+
+    #[inline]
+    pub fn local_type_at(&self, pos: usize, name: &str) -> Option<&str> {
+        if !self.has_local_types {
+            return None;
+        }
+        let body = self.innermost_body(pos);
+        // Find a local type named `name` declared before `pos` inside the same body
+        self.type_scopes
+            .iter()
+            .rev()
+            .find(|ts| ts.is_local && ts.simple == name && ts.start <= pos && ts.start >= body.0 && ts.end <= body.1)
+            .map(|ts| ts.bin.as_str())
+    }
+}
+
+/// Per-Unit memoization cache, automatically invalidated when `World::epoch` advances.
+pub struct UnitCache {
+    pub epoch: u64,
+    pub expr_ty: FxHashMap<usize, ExprTy>,
+    pub type_ty: FxHashMap<usize, Ty>,
+    pub ident_sym: FxHashMap<usize, Option<Sym>>,
+    pub local_ty: FxHashMap<(usize, usize), Ty>,
+    pub lambda_param: FxHashMap<(usize, usize), Ty>,
+    pub simple_type: FxHashMap<(usize, String), Result<Ty, bool>>,
+    pub enclosing: FxHashMap<usize, Rc<Vec<String>>>,
+}
+
+impl Default for UnitCache {
+    fn default() -> Self {
+        UnitCache {
+            epoch: u64::MAX,
+            expr_ty: fx_map(),
+            type_ty: fx_map(),
+            ident_sym: fx_map(),
+            local_ty: fx_map(),
+            lambda_param: fx_map(),
+            simple_type: fx_map(),
+            enclosing: fx_map(),
+        }
+    }
+}
+
+impl UnitCache {
+    #[inline]
+    pub fn ensure_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.expr_ty.clear();
+            self.type_ty.clear();
+            self.ident_sym.clear();
+            self.local_ty.clear();
+            self.lambda_param.clear();
+            self.simple_type.clear();
+            self.enclosing.clear();
+        }
+    }
+}
 
 /// A parsed file: an open document or a file read from disk.
 pub struct Unit {
@@ -21,20 +507,47 @@ pub struct Unit {
     pub text: String,
     pub tree: Tree,
     pub ctx: FileCtx,
+    /// O(1) lookup of single-type imports by simple name -> dotted name as written.
+    pub single_by_simple: FxHashMap<String, String>,
     pub lines: Lines,
     pub version: i64,
+    /// Lazily-built O(1) scope index (eliminates all `Node::parent()` walks!).
+    pub scopes: std::cell::OnceCell<UnitScopeIndex>,
+    pub cache: RefCell<UnitCache>,
 }
 
 impl Unit {
     pub fn new(path: PathBuf, uri: String, text: String, version: i64) -> Unit {
         let tree = syntax::parse(&text);
         let ctx = syntax::file_ctx(tree.root_node(), &text);
+        let mut single_by_simple = fx_map_cap(ctx.single.len());
+        for s in &ctx.single {
+            let simple = s.rsplit('.').next().unwrap_or(s);
+            single_by_simple.entry(simple.to_string()).or_insert_with(|| s.clone());
+        }
         let lines = Lines::new(&text);
-        Unit { path, uri, text, tree, ctx, lines, version }
+        Unit {
+            path,
+            uri,
+            text,
+            tree,
+            ctx,
+            single_by_simple,
+            lines,
+            version,
+            scopes: std::cell::OnceCell::new(),
+            cache: RefCell::new(UnitCache::default()),
+        }
     }
+    #[inline]
+    pub fn scopes(&self) -> &UnitScopeIndex {
+        self.scopes.get_or_init(|| UnitScopeIndex::build(self.tree.root_node(), &self.text, &self.ctx.package))
+    }
+    #[inline]
     pub fn root(&self) -> Node<'_> {
         self.tree.root_node()
     }
+    #[inline]
     pub fn t(&self, n: Node) -> &str {
         text(n, &self.text)
     }
@@ -52,8 +565,8 @@ pub enum ExprTy {
 #[derive(Clone, Debug)]
 pub enum Sym {
     Local { name: String, ty: Ty, decl: (usize, usize) },
-    Field { owner: String, field: Field, env: Env },
-    Method { owner: String, method: Method, env: Env, all: Vec<(String, Method, Env)> },
+    Field { owner: String, field: Rc<Field>, env: Rc<Env> },
+    Method { owner: String, method: Rc<Method>, env: Rc<Env>, all: Rc<Vec<MethodEntry>> },
     Type(String),
     Pkg(String),
 }
@@ -61,10 +574,41 @@ pub enum Sym {
 pub struct World {
     pub index: Index,
     pub ready: bool,
-    pub docs: HashMap<String, Rc<Unit>>,
-    models: RefCell<HashMap<String, Option<Rc<ClassModel>>>>,
-    building: RefCell<HashSet<String>>,
-    disk_units: RefCell<HashMap<u32, Rc<Unit>>>,
+    pub docs: FxHashMap<String, Rc<Unit>>,
+    /// Monotonic version counter incremented when models/index change; invalidates per-Unit caches.
+    pub epoch: Cell<u64>,
+    models: RefCell<FxHashMap<String, Option<Rc<ClassModel>>>>,
+    /// Outer class binary name -> synthetic/local model keys (Lombok builders, local classes) for O(1) invalidation.
+    extra_models: RefCell<FxHashMap<String, Vec<String>>>,
+    /// Cached hierarchies for both raw AND parameterized class types!
+    hierarchies: RefCell<FxHashMap<Ty, Rc<Hierarchy>>>,
+    /// Cached targeted method lookups: `(Ty, method_name, statics_only)` -> `Rc<Vec<MethodEntry>>`.
+    method_lookup_cache: RefCell<FxHashMap<(Ty, String, bool), Rc<Vec<MethodEntry>>>>,
+    /// Cached targeted field lookups: `(Ty, field_name)` -> `Option<FieldEntry>`.
+    field_lookup_cache: RefCell<FxHashMap<(Ty, String), Option<FieldEntry>>>,
+    /// Cached all-methods list per type (for instant member completion).
+    all_methods_cache: RefCell<FxHashMap<Ty, Rc<Vec<MethodEntry>>>>,
+    /// Cached all-fields list per type (for instant member completion).
+    all_fields_cache: RefCell<FxHashMap<Ty, Rc<Vec<FieldEntry>>>>,
+    /// Cached SAM lookups for functional interface types.
+    sam_cache: RefCell<FxHashMap<Ty, Option<(Rc<Method>, Rc<Env>)>>>,
+    /// Cached raw ancestor sets for O(1) `is_subclass(sub, sup)`.
+    ancestors: RefCell<FxHashMap<String, Rc<FxHashSet<String>>>>,
+    /// Cross-file caches for `Checker::opaque` and `Checker::sure`.
+    pub opaque_cache: RefCell<FxHashMap<String, bool>>,
+    pub sure_cache: RefCell<FxHashMap<String, bool>>,
+    /// Shared empty Env and empty MethodEntry list to avoid allocations.
+    pub empty_env: Rc<Env>,
+    empty_methods: Rc<Vec<MethodEntry>>,
+    building: RefCell<FxHashSet<String>>,
+    disk_units: RefCell<FxHashMap<u32, Rc<Unit>>>,
+    disk_order: RefCell<VecDeque<u32>>,
+    /// Content hash of each source file when its ClassModel was built (avoids false invalidation on didOpen!).
+    file_model_hashes: RefCell<FxHashMap<u32, u64>>,
+    /// Cached parsed units for external sources (JDK src.zip, -sources.jar).
+    pub external_units: RefCell<FxHashMap<PathBuf, Rc<Unit>>>,
+    /// Cached src.zip entry lookup: `java/util/UUID.java` -> `(full_zip_entry_name, zip::Entry)`.
+    pub src_zip_index: RefCell<Option<FxHashMap<String, (String, crate::zip::Entry)>>>,
     pub src_cache: PathBuf,
     pub src_zip: Option<PathBuf>,
     /// A lombok.config somewhere in the project: Lombok classes are not checked.
@@ -78,50 +622,184 @@ impl World {
         World {
             index: Index::default(),
             ready: false,
-            docs: HashMap::new(),
-            models: RefCell::new(HashMap::new()),
-            building: RefCell::new(HashSet::new()),
-            disk_units: RefCell::new(HashMap::new()),
+            docs: fx_map(),
+            epoch: Cell::new(1),
+            models: RefCell::new(fx_map_cap(1024)),
+            extra_models: RefCell::new(fx_map()),
+            hierarchies: RefCell::new(fx_map_cap(1024)),
+            method_lookup_cache: RefCell::new(fx_map_cap(2048)),
+            field_lookup_cache: RefCell::new(fx_map_cap(1024)),
+            all_methods_cache: RefCell::new(fx_map_cap(256)),
+            all_fields_cache: RefCell::new(fx_map_cap(256)),
+            sam_cache: RefCell::new(fx_map_cap(256)),
+            ancestors: RefCell::new(fx_map_cap(512)),
+            opaque_cache: RefCell::new(fx_map_cap(512)),
+            sure_cache: RefCell::new(fx_map_cap(512)),
+            empty_env: Rc::new(fx_map()),
+            empty_methods: Rc::new(Vec::new()),
+            building: RefCell::new(fx_set()),
+            disk_units: RefCell::new(fx_map_cap(256)),
+            disk_order: RefCell::new(VecDeque::with_capacity(256)),
+            file_model_hashes: RefCell::new(fx_map_cap(256)),
+            external_units: RefCell::new(fx_map_cap(16)),
+            src_zip_index: RefCell::new(None),
             src_cache,
             src_zip: None,
             lombok_config: false,
         }
     }
 
-    /// Forget what was derived from a source file.
+    #[inline]
+    pub fn bump_epoch(&self) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+    }
+
+    fn clear_derived_caches(&self) {
+        self.hierarchies.borrow_mut().clear();
+        self.method_lookup_cache.borrow_mut().clear();
+        self.field_lookup_cache.borrow_mut().clear();
+        self.all_methods_cache.borrow_mut().clear();
+        self.all_fields_cache.borrow_mut().clear();
+        self.sam_cache.borrow_mut().clear();
+        self.ancestors.borrow_mut().clear();
+        self.opaque_cache.borrow_mut().clear();
+        self.sure_cache.borrow_mut().clear();
+    }
+
+    /// Whether a class binary name comes from immutable JDK/JAR libraries (never invalidated by source edits).
+    #[inline]
+    fn is_lib_class(&self, bin: &str) -> bool {
+        matches!(self.index.classes.get(bin), Some(Loc::CtSym(_) | Loc::Jar(..)))
+    }
+
+    /// Whether every class referenced in `ty` is an immutable JDK/JAR library class.
+    fn is_lib_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Prim(_) | Ty::Null => true,
+            Ty::Class(n, args) => self.is_lib_class(n) && args.iter().all(|a| self.is_lib_ty(a)),
+            Ty::Array(e) => self.is_lib_ty(e),
+            Ty::Wild(Some((_, b))) => self.is_lib_ty(b),
+            Ty::Wild(None) => true,
+            _ => false,
+        }
+    }
+
+    /// Invalidates only project-source derived caches, keeping all JDK/JAR caches 100% hot!
+    fn clear_source_derived_caches(&self) {
+        self.hierarchies.borrow_mut().retain(|ty, _| self.is_lib_ty(ty));
+        self.method_lookup_cache.borrow_mut().retain(|(ty, _, _), _| self.is_lib_ty(ty));
+        self.field_lookup_cache.borrow_mut().retain(|(ty, _), _| self.is_lib_ty(ty));
+        self.all_methods_cache.borrow_mut().retain(|ty, _| self.is_lib_ty(ty));
+        self.all_fields_cache.borrow_mut().retain(|ty, _| self.is_lib_ty(ty));
+        self.sam_cache.borrow_mut().retain(|ty, _| self.is_lib_ty(ty));
+        self.ancestors.borrow_mut().retain(|bin, _| self.is_lib_class(bin));
+        self.opaque_cache.borrow_mut().retain(|bin, _| self.is_lib_class(bin));
+        self.sure_cache.borrow_mut().retain(|bin, _| self.is_lib_class(bin));
+    }
+
+    /// Forget what was derived from a source file. O(classes in file) instead of scanning all models.
     pub fn invalidate_file(&self, path: &std::path::Path) {
         let Some(id) = self.index.file_id(path) else { return };
-        self.disk_units.borrow_mut().remove(&id);
+        let had_disk = self.disk_units.borrow_mut().remove(&id).is_some();
+        self.file_model_hashes.borrow_mut().remove(&id);
+        let mut had_model = false;
         let mut m = self.models.borrow_mut();
+        let mut extras = self.extra_models.borrow_mut();
         for c in &self.index.file_classes[id as usize] {
-            m.remove(c);
-            let builder_prefix = format!("{c}$");
-            // Lombok builders and local classes (`Outer$Name#offset`) come from this file too
-            m.retain(|k, _| !(k.starts_with(&builder_prefix) && (k.ends_with("Builder") || k.contains('#'))));
+            if m.remove(c).is_some() {
+                had_model = true;
+            }
+            if let Some(sub_keys) = extras.remove(c) {
+                for k in sub_keys {
+                    if m.remove(&k).is_some() {
+                        had_model = true;
+                    }
+                }
+            }
+        }
+        drop(extras);
+        drop(m);
+        if had_model {
+            self.clear_source_derived_caches();
+            self.bump_epoch();
+        } else if had_disk {
+            self.bump_epoch();
         }
     }
 
     pub fn clear_models(&self) {
         self.models.borrow_mut().clear();
+        self.extra_models.borrow_mut().clear();
+        self.file_model_hashes.borrow_mut().clear();
+        self.clear_derived_caches();
         self.disk_units.borrow_mut().clear();
+        self.disk_order.borrow_mut().clear();
+        self.bump_epoch();
+    }
+
+    /// Stores an already-parsed unit into `disk_units` (used on clean `didClose` so we keep it warm).
+    pub fn cache_disk_unit(&self, id: u32, unit: Rc<Unit>) {
+        let mut cache = self.disk_units.borrow_mut();
+        if cache.contains_key(&id) {
+            cache.insert(id, unit);
+            return;
+        }
+        let mut order = self.disk_order.borrow_mut();
+        if cache.len() >= 256 {
+            if let Some(old) = order.pop_front() {
+                cache.remove(&old);
+            }
+        }
+        order.push_back(id);
+        cache.insert(id, unit);
+    }
+
+    /// Returns the cached disk unit without reading from disk.
+    pub fn cached_disk_unit(&self, id: u32) -> Option<Rc<Unit>> {
+        self.disk_units.borrow().get(&id).cloned()
+    }
+
+    /// Whether a cached model for `id` was built from text matching `text_hash`.
+    pub fn file_model_matches_hash(&self, id: u32, text_hash: u64) -> bool {
+        self.file_model_hashes.borrow().get(&id).copied() == Some(text_hash)
+    }
+
+    /// Whether any class declared by `path` currently has a cached model.
+    pub fn has_model_for_file(&self, path: &std::path::Path) -> bool {
+        let Some(id) = self.index.file_id(path) else { return false };
+        let m = self.models.borrow();
+        self.index.file_classes[id as usize].iter().any(|c| m.contains_key(c))
     }
 
     /// The unit of a source file: the open document, else the file on disk.
     pub fn unit_of_file(&self, id: u32) -> Option<Rc<Unit>> {
         let path = self.index.files.get(id as usize)?;
-        if let Some(u) = self.docs.get(&crate::text::key(path)) {
-            return Some(u.clone());
+        if !self.docs.is_empty() {
+            if let Some(u) = self.docs.get(&crate::text::key(path)) {
+                return Some(u.clone());
+            }
         }
         if let Some(u) = self.disk_units.borrow().get(&id) {
             return Some(u.clone());
         }
         let text = std::fs::read_to_string(path).ok()?;
         let u = Rc::new(Unit::new(path.clone(), crate::text::path_to_uri(path), text, 0));
-        let mut cache = self.disk_units.borrow_mut();
-        if cache.len() > 64 {
+        self.cache_disk_unit(id, u.clone());
+        Some(u)
+    }
+
+    /// Returns a cached parsed Unit for an external source file (JDK / -sources.jar).
+    pub fn external_unit(&self, path: &PathBuf) -> Option<Rc<Unit>> {
+        if let Some(u) = self.external_units.borrow().get(path) {
+            return Some(u.clone());
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let u = Rc::new(Unit::new(path.clone(), crate::text::path_to_uri(path), text, 0));
+        let mut cache = self.external_units.borrow_mut();
+        if cache.len() >= 24 {
             cache.clear();
         }
-        cache.insert(id, u.clone());
+        cache.insert(path.clone(), u.clone());
         Some(u)
     }
 
@@ -137,15 +815,21 @@ impl World {
         self.building.borrow_mut().insert(bin.to_string());
         let built = self.build_model(bin).map(Rc::new);
         self.building.borrow_mut().remove(bin);
-        // building an outer class may have made synthetic members (Lombok builders)
         if let Some(m) = self.models.borrow().get(bin) {
             if m.is_some() {
                 return m.clone();
             }
         }
+        if bin.contains('#') {
+            if let Some(top) = bin.split('$').next() {
+                self.extra_models.borrow_mut().entry(top.to_string()).or_default().push(bin.to_string());
+            }
+        }
         let mut cache = self.models.borrow_mut();
-        if cache.len() > 4000 {
+        if cache.len() > 16_000 {
             cache.clear();
+            self.extra_models.borrow_mut().clear();
+            self.clear_derived_caches();
         }
         cache.insert(bin.to_string(), built.clone());
         built
@@ -155,6 +839,7 @@ impl World {
         match self.index.classes.get(bin).copied() {
             Some(Loc::Source(id)) => {
                 let unit = self.unit_of_file(id)?;
+                self.file_model_hashes.borrow_mut().insert(id, crate::text::hash_u64_norm(&unit.text));
                 let node = find_type_decl(&unit, bin)?;
                 Some(self.source_model(&unit, node, bin))
             }
@@ -163,17 +848,15 @@ impl World {
                 Some(model::from_class(classfile::parse(&bytes)?))
             }
             None if bin.contains('#') => {
-                // a local class: Outer$Name#offset
                 let top = bin.split('$').next()?;
                 let Some(Loc::Source(id)) = self.index.classes.get(top).copied() else { return None };
                 let unit = self.unit_of_file(id)?;
                 let off: usize = bin.rsplit('#').next()?.parse().ok()?;
                 let leaf = unit.root().descendant_for_byte_range(off, off)?;
-                let node = syntax::ancestor(leaf, |k| syntax::is_type_decl(k)).filter(|d| d.start_byte() == off)?;
+                let node = syntax::ancestor(leaf, syntax::is_type_decl).filter(|d| d.start_byte() == off)?;
                 Some(self.source_model(&unit, node, bin))
             }
             None => {
-                // a Lombok builder of a source class
                 let (outer, _) = bin.rsplit_once('$')?;
                 if bin.ends_with("Builder") && matches!(self.index.classes.get(outer), Some(Loc::Source(_))) {
                     self.model(outer)?;
@@ -208,19 +891,17 @@ impl World {
         let this_ty = Ty::Class(bin.to_string(), tparams.iter().map(|(n, _)| Ty::Var(n.clone())).collect());
         let mut sup = None;
         let mut ifaces = Vec::new();
-        for c in named_children(decl) {
-            match c.kind() {
-                "superclass" => sup = named_children(c).first().map(|t| self.ty_of_type(u, *t)),
-                "super_interfaces" | "extends_interfaces" => {
-                    for tl in named_children(c) {
-                        for t in named_children(tl) {
-                            ifaces.push(self.ty_of_type(u, t));
-                        }
-                    }
-                }
-                _ => {}
+        for_each_named(decl, |c| match c.kind() {
+            "superclass" => sup = first_named(c).map(|t| self.ty_of_type(u, t)),
+            "super_interfaces" | "extends_interfaces" => {
+                for_each_named(c, |tl| {
+                    for_each_named(tl, |t| {
+                        ifaces.push(self.ty_of_type(u, t));
+                    });
+                });
             }
-        }
+            _ => {}
+        });
         if sup.is_none() {
             sup = match kind {
                 Kind::Enum => Some(Ty::Class("java.lang.Enum".into(), vec![this_ty.clone()])),
@@ -246,22 +927,23 @@ impl World {
             nested: Vec::new(),
             decl: field(decl, "name").and_then(decl_of),
             is_static,
+            fields_by_name: fx_map(),
+            methods_by_name: fx_map(),
         };
         let iface = matches!(kind, Kind::Interface | Kind::Annotation);
         let mut has_ctor = false;
-        // record components
         if kind == Kind::Record {
             let mut comps = Vec::new();
             if let Some(ps) = field(decl, "parameters") {
-                for p in named_children(ps) {
+                for_each_named(ps, |p| {
                     if let (Some(t), Some(n)) = (field(p, "type"), field(p, "name")) {
                         comps.push((u.t(n).to_string(), self.ty_of_type(u, t), n));
                     }
-                }
+                });
             }
             for (name, ty, n) in &comps {
-                m.fields.push(Field { name: name.clone(), ty: ty.clone(), access: ACC_PRIVATE | ACC_FINAL, enum_constant: false, decl: decl_of(*n), lombok: None });
-                m.methods.push(Method {
+                m.fields.push(Rc::new(Field { name: name.clone(), ty: ty.clone(), access: ACC_PRIVATE | ACC_FINAL, enum_constant: false, decl: decl_of(*n), lombok: None }));
+                m.methods.push(Rc::new(Method {
                     name: name.clone(),
                     tparams: vec![],
                     params: vec![],
@@ -272,9 +954,9 @@ impl World {
                     decl: decl_of(*n),
                     lombok: None,
                     throws: vec![],
-                });
+                }));
             }
-            m.methods.push(Method {
+            m.methods.push(Rc::new(Method {
                 name: "<init>".into(),
                 tparams: vec![],
                 params: comps.iter().map(|c| c.1.clone()).collect(),
@@ -285,29 +967,32 @@ impl World {
                 decl: field(decl, "name").and_then(decl_of),
                 lombok: None,
                 throws: vec![],
-            });
+            }));
         }
-        let Some(body) = field(decl, "body") else { return m };
+        let Some(body) = field(decl, "body") else {
+            m.build_indices();
+            return m;
+        };
         let mut members: Vec<Node> = Vec::new();
-        for c in named_children(body) {
+        for_each_named(body, |c| {
             if c.kind() == "enum_body_declarations" {
-                members.extend(named_children(c));
+                for_each_named(c, |x| members.push(x));
             } else {
                 members.push(c);
             }
-        }
+        });
         for c in members {
             match c.kind() {
                 "enum_constant" => {
                     if let Some(n) = field(c, "name") {
-                        m.fields.push(Field {
+                        m.fields.push(Rc::new(Field {
                             name: u.t(n).to_string(),
                             ty: this_ty.clone(),
                             access: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
                             enum_constant: true,
                             decl: decl_of(n),
                             lombok: None,
-                        });
+                        }));
                     }
                 }
                 "field_declaration" | "constant_declaration" => {
@@ -318,11 +1003,14 @@ impl World {
                     }
                     let Some(tn) = field(c, "type") else { continue };
                     let base = self.ty_of_type(u, tn);
-                    for d in named_children(c).into_iter().filter(|d| d.kind() == "variable_declarator") {
-                        let Some(n) = field(d, "name") else { continue };
-                        let ty = with_dims(base.clone(), field(d, "dimensions").map_or(0, |x| u.t(x).matches('[').count()));
-                        m.fields.push(Field { name: u.t(n).to_string(), ty, access: acc, enum_constant: false, decl: decl_of(n), lombok: None });
-                    }
+                    for_each_named(c, |d| {
+                        if d.kind() == "variable_declarator" {
+                            if let Some(n) = field(d, "name") {
+                                let ty = with_dims(base.clone(), field(d, "dimensions").map_or(0, |x| u.t(x).matches('[').count()));
+                                m.fields.push(Rc::new(Field { name: u.t(n).to_string(), ty, access: acc, enum_constant: false, decl: decl_of(n), lombok: None }));
+                            }
+                        }
+                    });
                 }
                 "method_declaration" | "annotation_type_element_declaration" => {
                     let fm = syntax::modifiers(c, &u.text);
@@ -342,7 +1030,7 @@ impl World {
                     let ret = field(c, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
                     let ret = with_dims(ret, field(c, "dimensions").map_or(0, |x| u.t(x).matches('[').count()));
                     let (params, names, varargs) = self.params(u, field(c, "parameters"));
-                    m.methods.push(Method { name: u.t(n).to_string(), tparams, params, param_names: names, ret, access: acc, varargs, decl: decl_of(n), lombok: None, throws: self.throws_of(u, c) });
+                    m.methods.push(Rc::new(Method { name: u.t(n).to_string(), tparams, params, param_names: names, ret, access: acc, varargs, decl: decl_of(n), lombok: None, throws: self.throws_of(u, c) }));
                 }
                 "constructor_declaration" | "compact_constructor_declaration" => {
                     has_ctor = true;
@@ -351,7 +1039,7 @@ impl World {
                     }
                     let fm = syntax::modifiers(c, &u.text);
                     let (params, names, varargs) = self.params(u, field(c, "parameters"));
-                    m.methods.push(Method {
+                    m.methods.push(Rc::new(Method {
                         name: "<init>".into(),
                         tparams: self.type_params(u, field(c, "type_parameters")),
                         params,
@@ -362,7 +1050,7 @@ impl World {
                         decl: field(c, "name").and_then(decl_of),
                         lombok: None,
                         throws: self.throws_of(u, c),
-                    });
+                    }));
                 }
                 k if syntax::is_type_decl(k) => {
                     if let Some(n) = field(c, "name") {
@@ -374,15 +1062,16 @@ impl World {
         }
         if kind == Kind::Enum {
             let arr = Ty::Array(Box::new(this_ty.clone()));
-            m.methods.push(synthetic("values", vec![], vec![], arr, ACC_PUBLIC | ACC_STATIC, None));
-            m.methods.push(synthetic("valueOf", vec![Ty::string()], vec!["name".into()], this_ty.clone(), ACC_PUBLIC | ACC_STATIC, None));
+            m.methods.push(Rc::new(synthetic("values", vec![], vec![], arr, ACC_PUBLIC | ACC_STATIC, None)));
+            m.methods.push(Rc::new(synthetic("valueOf", vec![Ty::string()], vec!["name".into()], this_ty.clone(), ACC_PUBLIC | ACC_STATIC, None)));
         }
         if Self::uses_lombok(&u.ctx) || mods.annotations.iter().any(|(n, _)| n.starts_with("lombok.")) {
             self.lombok(u, decl, &mods, &mut m, &this_ty, &mut has_ctor);
         }
         if !has_ctor && matches!(kind, Kind::Class | Kind::Enum) && !m.methods.iter().any(|x| x.is_ctor()) {
-            m.methods.push(synthetic("<init>", vec![], vec![], Ty::Prim("void"), ACC_PUBLIC, None));
+            m.methods.push(Rc::new(synthetic("<init>", vec![], vec![], Ty::Prim("void"), ACC_PUBLIC, None)));
         }
+        m.build_indices();
         m
     }
 
@@ -391,23 +1080,23 @@ impl World {
         let class_has = |n: &str| mods.annotation(n).is_some();
         let data = class_has("Data");
         let value = class_has("Value");
-        let fields_info: Vec<(Field, syntax::Mods, bool)> = {
-            let mut out = Vec::new();
-            if let Some(body) = field(decl, "body") {
-                for c in named_children(body).into_iter().filter(|c| c.kind() == "field_declaration") {
-                    let fm = syntax::modifiers(c, &u.text);
-                    for d in named_children(c).into_iter().filter(|d| d.kind() == "variable_declarator") {
-                        let Some(n) = field(d, "name") else { continue };
-                        if let Some(f) = m.fields.iter().find(|f| f.name == u.t(n)) {
-                            out.push((f.clone(), syntax::modifiers(c, &u.text), field(d, "value").is_some()));
+        let mut fields_info: Vec<(Rc<Field>, syntax::Mods, bool)> = Vec::new();
+        if let Some(body) = field(decl, "body") {
+            for_each_named(body, |c| {
+                if c.kind() == "field_declaration" {
+                    for_each_named(c, |d| {
+                        if d.kind() == "variable_declarator" {
+                            if let Some(n) = field(d, "name") {
+                                if let Some(f) = m.fields.iter().find(|f| f.name == u.t(n)) {
+                                    fields_info.push((f.clone(), syntax::modifiers(c, &u.text), field(d, "value").is_some()));
+                                }
+                            }
                         }
-                    }
-                    let _ = fm;
+                    });
                 }
-            }
-            out
-        };
-        let inst: Vec<&(Field, syntax::Mods, bool)> = fields_info.iter().filter(|(f, _, _)| !acc_has(f.access, ACC_STATIC) && !f.name.starts_with('$')).collect();
+            });
+        }
+        let inst: Vec<&(Rc<Field>, syntax::Mods, bool)> = fields_info.iter().filter(|(f, _, _)| !acc_has(f.access, ACC_STATIC) && !f.name.starts_with('$')).collect();
         let none_level = |a: Option<&str>| a.map_or(false, |s| s.contains("NONE"));
         let class_getter = class_has("Getter") || data || value;
         let class_setter = (class_has("Setter") || data) && !value;
@@ -423,7 +1112,7 @@ impl World {
                     format!("get{cap}")
                 };
                 if !m.methods.iter().any(|x| x.name == name && x.params.is_empty()) {
-                    m.methods.push(synthetic(&name, vec![], vec![], f.ty.clone(), ACC_PUBLIC, f.decl.clone()).lombok("Getter"));
+                    m.methods.push(Rc::new(synthetic(&name, vec![], vec![], f.ty.clone(), ACC_PUBLIC, f.decl.clone()).lombok("Getter")));
                 }
             }
             let s = fm.annotation("Setter");
@@ -431,25 +1120,25 @@ impl World {
                 let base = if f.ty == Ty::Prim("boolean") && f.name.starts_with("is") && f.name[2..].starts_with(|c: char| c.is_uppercase()) { capitalize(&f.name[2..]) } else { cap.clone() };
                 let name = format!("set{base}");
                 if !m.methods.iter().any(|x| x.name == name && x.params.len() == 1) {
-                    m.methods.push(synthetic(&name, vec![f.ty.clone()], vec![f.name.clone()], Ty::Prim("void"), ACC_PUBLIC, f.decl.clone()).lombok("Setter"));
+                    m.methods.push(Rc::new(synthetic(&name, vec![f.ty.clone()], vec![f.name.clone()], Ty::Prim("void"), ACC_PUBLIC, f.decl.clone()).lombok("Setter")));
                 }
             }
             if class_has("With") || fm.annotation("With").is_some() {
-                m.methods.push(synthetic(&format!("with{cap}"), vec![f.ty.clone()], vec![f.name.clone()], this_ty.clone(), ACC_PUBLIC, f.decl.clone()).lombok("With"));
+                m.methods.push(Rc::new(synthetic(&format!("with{cap}"), vec![f.ty.clone()], vec![f.name.clone()], this_ty.clone(), ACC_PUBLIC, f.decl.clone()).lombok("With")));
             }
         }
         let ctor = |fs: Vec<&Field>, tag: &'static str| {
-            synthetic("<init>", fs.iter().map(|f| f.ty.clone()).collect(), fs.iter().map(|f| f.name.clone()).collect(), Ty::Prim("void"), ACC_PUBLIC, m.decl.clone()).lombok(tag)
+            Rc::new(synthetic("<init>", fs.iter().map(|f| f.ty.clone()).collect(), fs.iter().map(|f| f.name.clone()).collect(), Ty::Prim("void"), ACC_PUBLIC, m.decl.clone()).lombok(tag))
         };
         let mut ctors = Vec::new();
         if class_has("NoArgsConstructor") {
             ctors.push(ctor(vec![], "NoArgsConstructor"));
         }
         if class_has("AllArgsConstructor") || (value && !class_has("NoArgsConstructor")) || (class_has("Builder") && !class_has("NoArgsConstructor") && !*has_ctor) {
-            ctors.push(ctor(inst.iter().map(|(f, _, _)| f).collect(), "AllArgsConstructor"));
+            ctors.push(ctor(inst.iter().map(|(f, _, _)| f.as_ref()).collect(), "AllArgsConstructor"));
         }
         if class_has("RequiredArgsConstructor") || (data && !class_has("AllArgsConstructor") && !class_has("NoArgsConstructor") && !*has_ctor) {
-            let req: Vec<&Field> = inst.iter().filter(|(f, fm, init)| (acc_has(f.access, ACC_FINAL) && !init) || fm.annotation("NonNull").is_some()).map(|(f, _, _)| f).collect();
+            let req: Vec<&Field> = inst.iter().filter(|(f, fm, init)| (acc_has(f.access, ACC_FINAL) && !init) || fm.annotation("NonNull").is_some()).map(|(f, _, _)| f.as_ref()).collect();
             ctors.push(ctor(req, "RequiredArgsConstructor"));
         }
         for c in ctors {
@@ -471,7 +1160,7 @@ impl World {
         ];
         for (a, t) in loggers {
             if class_has(a) {
-                m.fields.push(Field { name: "log".into(), ty: Ty::class(t), access: ACC_PRIVATE | ACC_STATIC | ACC_FINAL, enum_constant: false, decl: m.decl.clone(), lombok: Some("Slf4j") });
+                m.fields.push(Rc::new(Field { name: "log".into(), ty: Ty::class(t), access: ACC_PRIVATE | ACC_STATIC | ACC_FINAL, enum_constant: false, decl: m.decl.clone(), lombok: Some("Slf4j") }));
                 break;
             }
         }
@@ -479,9 +1168,9 @@ impl World {
             let simple = model::simple_name(&m.name).to_string();
             let bname = format!("{}${simple}Builder", m.name);
             let bty = Ty::class(&bname);
-            m.methods.push(synthetic("builder", vec![], vec![], bty.clone(), ACC_PUBLIC | ACC_STATIC, m.decl.clone()).lombok("Builder"));
+            m.methods.push(Rc::new(synthetic("builder", vec![], vec![], bty.clone(), ACC_PUBLIC | ACC_STATIC, m.decl.clone()).lombok("Builder")));
             if class_has("Builder") && mods.annotation("Builder").map_or(false, |a| a.contains("toBuilder") && a.contains("true")) {
-                m.methods.push(synthetic("toBuilder", vec![], vec![], bty.clone(), ACC_PUBLIC, m.decl.clone()).lombok("Builder"));
+                m.methods.push(Rc::new(synthetic("toBuilder", vec![], vec![], bty.clone(), ACC_PUBLIC, m.decl.clone()).lombok("Builder")));
             }
             let mut b = ClassModel {
                 name: bname.clone(),
@@ -491,46 +1180,53 @@ impl World {
                 sup: Some(Ty::object()),
                 ifaces: vec![],
                 fields: vec![],
-                methods: vec![],
+                methods: Vec::with_capacity(inst.len() + 1),
                 nested: vec![],
                 decl: m.decl.clone(),
                 is_static: true,
+                fields_by_name: fx_map(),
+                methods_by_name: fx_map(),
             };
             for (f, _, _) in &inst {
-                b.methods.push(synthetic(&f.name, vec![f.ty.clone()], vec![f.name.clone()], bty.clone(), ACC_PUBLIC, f.decl.clone()).lombok("Builder"));
+                b.methods.push(Rc::new(synthetic(&f.name, vec![f.ty.clone()], vec![f.name.clone()], bty.clone(), ACC_PUBLIC, f.decl.clone()).lombok("Builder")));
             }
-            b.methods.push(synthetic("build", vec![], vec![], this_ty.clone(), ACC_PUBLIC, m.decl.clone()).lombok("Builder"));
+            b.methods.push(Rc::new(synthetic("build", vec![], vec![], this_ty.clone(), ACC_PUBLIC, m.decl.clone()).lombok("Builder")));
+            b.build_indices();
             m.nested.push(bname.clone());
+            self.extra_models.borrow_mut().entry(m.name.clone()).or_default().push(bname.clone());
             self.models.borrow_mut().insert(bname, Some(Rc::new(b)));
         }
     }
 
     /// The types in a declaration's `throws` clause.
     fn throws_of(&self, u: &Unit, decl: Node) -> Vec<Ty> {
-        named_children(decl)
-            .into_iter()
-            .filter(|c| c.kind() == "throws")
-            .flat_map(named_children)
-            .map(|t| self.ty_of_type(u, t))
-            .collect()
+        let mut out = Vec::new();
+        for_each_named(decl, |c| {
+            if c.kind() == "throws" {
+                for_each_named(c, |t| out.push(self.ty_of_type(u, t)));
+            }
+        });
+        out
     }
 
     fn type_params(&self, u: &Unit, tp: Option<Node>) -> Vec<(String, Ty)> {
         let Some(tp) = tp else { return vec![] };
-        named_children(tp)
-            .into_iter()
-            .filter(|p| p.kind() == "type_parameter")
-            .filter_map(|p| {
-                let kids = named_children(p);
-                let name = kids.iter().find(|k| k.kind() == "type_identifier" || k.kind() == "identifier")?;
-                let bound = kids
-                    .iter()
-                    .find(|k| k.kind() == "type_bound")
-                    .and_then(|b| named_children(*b).first().map(|t| self.ty_of_type(u, *t)))
-                    .unwrap_or_else(Ty::object);
-                Some((u.t(*name).to_string(), bound))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for_each_named(tp, |p| {
+            if p.kind() == "type_parameter" {
+                let mut name = None;
+                let mut bound = None;
+                for_each_named(p, |k| match k.kind() {
+                    "type_identifier" | "identifier" if name.is_none() => name = Some(u.t(k).to_string()),
+                    "type_bound" if bound.is_none() => bound = first_named(k).map(|t| self.ty_of_type(u, t)),
+                    _ => {}
+                });
+                if let Some(n) = name {
+                    out.push((n, bound.unwrap_or_else(Ty::object)));
+                }
+            }
+        });
+        out
     }
 
     fn params(&self, u: &Unit, ps: Option<Node>) -> (Vec<Ty>, Vec<String>, bool) {
@@ -538,95 +1234,58 @@ impl World {
         let mut names = Vec::new();
         let mut varargs = false;
         let Some(ps) = ps else { return (tys, names, varargs) };
-        for p in named_children(ps) {
-            match p.kind() {
-                "formal_parameter" => {
-                    let t = field(p, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
-                    let t = with_dims(t, field(p, "dimensions").map_or(0, |x| u.t(x).matches('[').count()));
-                    tys.push(t);
-                    names.push(field(p, "name").map(|n| u.t(n).to_string()).unwrap_or_default());
-                }
-                "spread_parameter" => {
-                    let kids = named_children(p);
-                    let t = kids.iter().find(|k| is_type_kind(k.kind())).map_or(Ty::Unknown, |t| self.ty_of_type(u, *t));
-                    tys.push(Ty::Array(Box::new(t)));
-                    let n = kids.iter().find(|k| k.kind() == "variable_declarator").and_then(|d| field(*d, "name"));
-                    names.push(n.map(|n| u.t(n).to_string()).unwrap_or_default());
-                    varargs = true;
-                }
-                _ => {}
+        for_each_named(ps, |p| match p.kind() {
+            "formal_parameter" => {
+                let t = field(p, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
+                let t = with_dims(t, field(p, "dimensions").map_or(0, |x| u.t(x).matches('[').count()));
+                tys.push(t);
+                names.push(field(p, "name").map(|n| u.t(n).to_string()).unwrap_or_default());
             }
-        }
+            "spread_parameter" => {
+                let mut t = Ty::Unknown;
+                let mut nm = String::new();
+                for_each_named(p, |k| {
+                    if !t.is_known() && is_type_kind(k.kind()) {
+                        t = self.ty_of_type(u, k);
+                    } else if k.kind() == "variable_declarator" {
+                        if let Some(n) = field(k, "name") {
+                            nm = u.t(n).to_string();
+                        }
+                    }
+                });
+                tys.push(Ty::Array(Box::new(t)));
+                names.push(nm);
+                varargs = true;
+            }
+            _ => {}
+        });
         (tys, names, varargs)
     }
 
     // ------------------------------------------------------------------ type names
 
-    /// Binary names of the classes around a node, innermost first. A local class is
-    /// `Outer$Name#offset`.
-    pub fn enclosing_classes(&self, u: &Unit, n: Node) -> Vec<String> {
-        let mut chain = Vec::new();
-        let mut cur = Some(n);
-        while let Some(c) = cur {
-            if syntax::is_type_decl(c.kind()) && field(c, "name").is_some() {
-                chain.push(c);
-            }
-            cur = c.parent();
-        }
-        let mut out: Vec<String> = Vec::new();
-        for c in chain.iter().rev() {
-            let name = u.t(field(*c, "name").unwrap());
-            let local = c.parent().map_or(false, |p| !matches!(p.kind(), "program" | "class_body" | "interface_body" | "enum_body" | "enum_body_declarations" | "annotation_type_body"));
-            let bin = match out.last() {
-                None => {
-                    if u.ctx.package.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!("{}.{name}", u.ctx.package)
-                    }
-                }
-                Some(prev) if local => format!("{prev}${name}#{}", c.start_byte()),
-                Some(prev) => format!("{prev}${name}"),
-            };
-            out.push(bin);
-        }
-        out.reverse();
-        out
-    }
-
-    /// A class declared in a block before `n`: `record Row(...)` inside a method.
-    fn local_type(&self, u: &Unit, n: Node, name: &str) -> Option<String> {
+    /// Binary names of the classes around a node, innermost first. O(1) via `UnitScopeIndex` (ZERO `Node::parent()`!).
+    pub fn enclosing_classes(&self, u: &Unit, n: Node) -> Rc<Vec<String>> {
         let pos = n.start_byte();
-        let mut cur = n.parent();
-        while let Some(c) = cur {
-            if matches!(c.kind(), "block" | "constructor_body" | "switch_block_statement_group") {
-                for s in named_children(c) {
-                    if s.start_byte() > pos {
-                        break;
-                    }
-                    if syntax::is_type_decl(s.kind()) && field(s, "name").map_or(false, |x| u.t(x) == name) {
-                        return self.enclosing_classes(u, s).into_iter().next();
-                    }
-                }
+        let scopes = u.scopes();
+        let cache_key = scopes.innermost_type_id(pos);
+        let epoch = self.epoch.get();
+        {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            if let Some(hit) = cache.enclosing.get(&cache_key) {
+                return hit.clone();
             }
-            cur = c.parent();
         }
-        None
-    }
-
-    fn type_var_in_scope(&self, u: &Unit, n: Node, name: &str) -> bool {
-        let mut cur = Some(n);
-        while let Some(c) = cur {
-            if let Some(tp) = field(c, "type_parameters") {
-                for p in named_children(tp) {
-                    if named_children(p).first().map_or(false, |k| u.t(*k) == name) {
-                        return true;
-                    }
-                }
-            }
-            cur = c.parent();
-        }
-        false
+        let mut matching: Vec<&TypeScope> = scopes.type_scopes.iter().filter(|ts| ts.start <= pos && pos <= ts.end).collect();
+        // Innermost first (smallest span first)
+        matching.sort_unstable_by_key(|ts| ts.end - ts.start);
+        let out: Vec<String> = matching.into_iter().map(|ts| ts.bin.clone()).collect();
+        let rc = Rc::new(out);
+        let mut cache = u.cache.borrow_mut();
+        cache.ensure_epoch(epoch);
+        cache.enclosing.insert(cache_key, rc.clone());
+        rc
     }
 
     /// A member class named `name` of `owner` or of its supertypes.
@@ -652,31 +1311,47 @@ impl World {
         None
     }
 
-    /// Resolves a simple type name used at `n`. `Err(true)` when the name could still exist
-    /// (an import or a package we cannot see), `Err(false)` when it surely does not.
+    /// Resolves a simple type name used at `n`. O(1) via `UnitScopeIndex` + `UnitCache::simple_type` (ZERO `Node::parent()`!).
     pub fn resolve_simple(&self, u: &Unit, n: Node, name: &str) -> Result<Ty, bool> {
-        if self.type_var_in_scope(u, n, name) {
+        let pos = n.start_byte();
+        let scopes = u.scopes();
+        if scopes.type_var_in_scope(pos, name) {
             return Ok(Ty::Var(name.to_string()));
         }
-        if let Some(l) = self.local_type(u, n, name) {
-            return Ok(Ty::class(&l));
+        if let Some(l) = scopes.local_type_at(pos, name) {
+            return Ok(Ty::class(l));
         }
-        for e in self.enclosing_classes(u, n) {
-            if model::simple_name(&e) == name {
-                return Ok(Ty::class(&e));
+        let td_id = scopes.innermost_type_id(pos);
+        let epoch = self.epoch.get();
+        {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            if let Some(hit) = cache.simple_type.get(&(td_id, name.to_string())) {
+                return hit.clone();
             }
-            if let Some(m) = self.member_type(&e, name, 0) {
+        }
+        let res = self.compute_resolve_simple(u, n, name);
+        let mut cache = u.cache.borrow_mut();
+        cache.ensure_epoch(epoch);
+        cache.simple_type.insert((td_id, name.to_string()), res.clone());
+        res
+    }
+
+    fn compute_resolve_simple(&self, u: &Unit, n: Node, name: &str) -> Result<Ty, bool> {
+        let encl = self.enclosing_classes(u, n);
+        for e in encl.iter() {
+            if model::simple_name(e) == name {
+                return Ok(Ty::class(e));
+            }
+            if let Some(m) = self.member_type(e, name, 0) {
                 return Ok(Ty::class(&m));
             }
         }
-        let suffix = format!(".{name}");
-        for s in &u.ctx.single {
-            if s.ends_with(&suffix) || s == name {
-                return match self.index.lookup_dotted(s) {
-                    Some(b) => Ok(Ty::class(&b)),
-                    None => Ok(Ty::class(s)),
-                };
-            }
+        if let Some(s) = u.single_by_simple.get(name) {
+            return match self.index.lookup_dotted(s) {
+                Some(b) => Ok(Ty::class(&b)),
+                None => Ok(Ty::class(s)),
+            };
         }
         let same = if u.ctx.package.is_empty() { name.to_string() } else { format!("{}.{name}", u.ctx.package) };
         if self.index.has(&same) {
@@ -687,12 +1362,13 @@ impl World {
             if let Some(b) = self.index.lookup_dotted(&format!("{p}.{name}")) {
                 return Ok(Ty::class(&b));
             }
-            // `import a.b.*` of a package we know nothing about, or of a class's members
-            if !self.index.packages.contains(p) && self.index.lookup_dotted(p).is_none() {
-                maybe = true;
-            } else if let Some(c) = self.index.lookup_dotted(p) {
-                if let Some(m) = self.member_type(&c, name, 0) {
-                    return Ok(Ty::class(&m));
+            if !self.index.packages.contains(p) {
+                if let Some(c) = self.index.lookup_dotted(p) {
+                    if let Some(m) = self.member_type(&c, name, 0) {
+                        return Ok(Ty::class(&m));
+                    }
+                } else {
+                    maybe = true;
                 }
             }
         }
@@ -703,8 +1379,25 @@ impl World {
         Err(maybe)
     }
 
-    /// A type written in source.
+    /// A type written in source (memoized per AST node in `u.cache`).
     pub fn ty_of_type(&self, u: &Unit, n: Node) -> Ty {
+        let id = n.id();
+        let epoch = self.epoch.get();
+        {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            if let Some(hit) = cache.type_ty.get(&id) {
+                return hit.clone();
+            }
+        }
+        let ty = self.compute_ty_of_type(u, n);
+        let mut cache = u.cache.borrow_mut();
+        cache.ensure_epoch(epoch);
+        cache.type_ty.insert(id, ty.clone());
+        ty
+    }
+
+    fn compute_ty_of_type(&self, u: &Unit, n: Node) -> Ty {
         match n.kind() {
             "integral_type" | "floating_point_type" | "boolean_type" | "void_type" => model::prim(u.t(n)).unwrap_or(Ty::Unknown),
             "type_identifier" | "identifier" => {
@@ -715,18 +1408,29 @@ impl World {
                 self.resolve_simple(u, n, name).unwrap_or_else(|_| Ty::Unresolved(name.to_string()))
             }
             "scoped_type_identifier" | "scoped_identifier" => {
-                let parts: Vec<Node> = named_children(n).into_iter().filter(|k| matches!(k.kind(), "type_identifier" | "identifier" | "scoped_type_identifier" | "scoped_identifier")).collect();
-                let dotted = syntax::compact(&parts.iter().map(|p| u.t(*p)).collect::<Vec<_>>().join("."));
+                let mut dotted = String::new();
+                for_each_named(n, |k| {
+                    if matches!(k.kind(), "type_identifier" | "identifier" | "scoped_type_identifier" | "scoped_identifier") {
+                        if !dotted.is_empty() {
+                            dotted.push('.');
+                        }
+                        dotted.push_str(&syntax::compact(u.t(k)));
+                    }
+                });
                 self.resolve_dotted(u, n, &dotted)
             }
             "generic_type" => {
-                let kids = named_children(n);
-                let base = kids.first().map_or(Ty::Unknown, |b| self.ty_of_type(u, *b));
-                let args = kids
-                    .iter()
-                    .find(|k| k.kind() == "type_arguments")
-                    .map(|ta| named_children(*ta).into_iter().map(|a| self.ty_of_type(u, a)).collect())
-                    .unwrap_or_default();
+                let mut base = Ty::Unknown;
+                let mut args = Vec::new();
+                let mut first = true;
+                for_each_named(n, |k| {
+                    if first {
+                        first = false;
+                        base = self.ty_of_type(u, k);
+                    } else if k.kind() == "type_arguments" {
+                        for_each_named(k, |a| args.push(self.ty_of_type(u, a)));
+                    }
+                });
                 match base {
                     Ty::Class(name, _) => Ty::Class(name, args),
                     other => other,
@@ -736,16 +1440,23 @@ impl World {
                 let e = field(n, "element").map_or(Ty::Unknown, |e| self.ty_of_type(u, e));
                 with_dims(e, field(n, "dimensions").map_or(1, |d| u.t(d).matches('[').count()))
             }
-            "annotated_type" => named_children(n).into_iter().rev().find(|k| is_type_kind(k.kind())).map_or(Ty::Unknown, |t| self.ty_of_type(u, t)),
+            "annotated_type" => {
+                let mut last = None;
+                for_each_named(n, |k| {
+                    if is_type_kind(k.kind()) {
+                        last = Some(k);
+                    }
+                });
+                last.map_or(Ty::Unknown, |t| self.ty_of_type(u, t))
+            }
             "wildcard" => {
-                let kids = syntax::children(n);
-                let ext = !kids.iter().any(|k| k.kind() == "super");
-                match named_children(n).into_iter().find(|k| is_type_kind(k.kind())) {
+                let ext = !has_child_kind(n, "super");
+                match find_named(n, |k| is_type_kind(k.kind())) {
                     Some(t) => Ty::Wild(Some((ext, Box::new(self.ty_of_type(u, t))))),
                     None => Ty::Wild(None),
                 }
             }
-            "catch_type" => named_children(n).first().map_or(Ty::Unknown, |t| self.ty_of_type(u, *t)),
+            "catch_type" => first_named(n).map_or(Ty::Unknown, |t| self.ty_of_type(u, t)),
             _ => Ty::Unknown,
         }
     }
@@ -770,32 +1481,60 @@ impl World {
 
     // ------------------------------------------------------------------ members
 
-    fn env_of(&self, m: &ClassModel, args: &[Ty]) -> Env {
-        // `?` and raw types read as the variable's bound, its own variables left as `?`
-        let own: Env = m.tparams.iter().map(|(v, _)| (v.clone(), Ty::Wild(None))).collect();
-        let mut env = Env::new();
+    fn env_of(&self, m: &ClassModel, args: &[Ty]) -> Rc<Env> {
+        if m.tparams.is_empty() {
+            return self.empty_env.clone();
+        }
+        let mut env = fx_map_cap(m.tparams.len());
+        let mut own: Option<Env> = None;
         for (i, (v, bound)) in m.tparams.iter().enumerate() {
             let t = match args.get(i) {
-                Some(Ty::Wild(None)) | None => bound.subst(&own),
-                // a lambda for `Consumer<? super T>` takes a T
+                Some(Ty::Wild(None)) | None => {
+                    if bound.contains_var() {
+                        let own_ref = own.get_or_insert_with(|| m.tparams.iter().map(|(tv, _)| (tv.clone(), Ty::Wild(None))).collect());
+                        bound.subst(own_ref)
+                    } else {
+                        bound.clone()
+                    }
+                }
                 Some(Ty::Wild(Some((false, b)))) => (**b).clone(),
                 Some(a) => a.clone(),
             };
             env.insert(v.clone(), t);
         }
-        env
+        Rc::new(env)
     }
 
-    /// The type and its supertypes, each with the substitution of its type variables.
-    pub fn hierarchy(&self, ty: &Ty) -> Vec<(Rc<ClassModel>, Env)> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut queue = std::collections::VecDeque::new();
-        let start = match ty.upper() {
-            Ty::Array(_) | Ty::Var(_) => Ty::object(),
-            Ty::Prim(_) => return out,
-            t => t,
+    /// Cached hierarchy for ANY type (both raw AND parameterized like `List<Order5>`, `FluentQuery<Order5>`!).
+    pub fn hierarchy_rc(&self, ty: &Ty) -> Rc<Hierarchy> {
+        let start = match ty {
+            Ty::Class(..) => {
+                if let Some(hit) = self.hierarchies.borrow().get(ty) {
+                    return hit.clone();
+                }
+                ty.clone()
+            }
+            Ty::Array(_) | Ty::Var(_) => return self.hierarchy_rc(&Ty::object()),
+            Ty::Prim(_) => return Rc::new(Vec::new()),
+            Ty::Wild(..) => {
+                let u = ty.upper();
+                return self.hierarchy_rc(&u);
+            }
+            _ => return Rc::new(Vec::new()),
         };
+        let h = Rc::new(self.compute_hierarchy(start.clone()));
+        let mut cache = self.hierarchies.borrow_mut();
+        if cache.len() > 16_000 {
+            cache.clear();
+        }
+        cache.insert(start, h.clone());
+        h
+    }
+
+    fn compute_hierarchy(&self, start: Ty) -> Hierarchy {
+        let mut out = Vec::with_capacity(8);
+        let mut seen = fx_set_cap(16);
+        let mut queue = VecDeque::with_capacity(8);
         queue.push_back(start);
         let mut interface_seen = false;
         while let Some(t) = queue.pop_front() {
@@ -809,7 +1548,7 @@ impl World {
                 interface_seen = true;
             }
             for s in m.sup.iter().chain(&m.ifaces) {
-                queue.push_back(s.subst(&env));
+                queue.push_back(if env.is_empty() { s.clone() } else { s.subst(&env) });
             }
             out.push((m, env));
             if out.len() > 64 {
@@ -818,83 +1557,240 @@ impl World {
         }
         if interface_seen && !seen.contains(OBJECT) {
             if let Some(o) = self.model(OBJECT) {
-                out.push((o, Env::new()));
+                out.push((o, self.empty_env.clone()));
             }
         }
         out
     }
 
-    pub fn is_subclass(&self, sub: &str, sup: &str) -> bool {
-        sub == sup || self.hierarchy(&Ty::class(sub)).iter().any(|(m, _)| m.name == sup)
+    /// Cached ancestor name set for O(1) `is_subclass` checks (zero generic substitution!).
+    fn ancestors_of(&self, bin: &str) -> Rc<FxHashSet<String>> {
+        if let Some(hit) = self.ancestors.borrow().get(bin) {
+            return hit.clone();
+        }
+        let mut seen = fx_set_cap(16);
+        let mut queue = VecDeque::with_capacity(8);
+        queue.push_back(bin.to_string());
+        let mut interface_seen = false;
+        let mut count = 0usize;
+        while let Some(name) = queue.pop_front() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let Some(m) = self.model(&name) else { continue };
+            if m.kind == Kind::Interface || m.kind == Kind::Annotation {
+                interface_seen = true;
+            }
+            for s in m.sup.iter().chain(&m.ifaces) {
+                if let Some(sn) = s.class_name() {
+                    if !seen.contains(sn) {
+                        queue.push_back(sn.to_string());
+                    }
+                }
+            }
+            count += 1;
+            if count > 64 {
+                break;
+            }
+        }
+        if interface_seen {
+            seen.insert(OBJECT.to_string());
+        }
+        let rc = Rc::new(seen);
+        self.ancestors.borrow_mut().insert(bin.to_string(), rc.clone());
+        rc
     }
 
-    /// The fields visible on a type: (owner, field, env).
-    pub fn fields_of(&self, ty: &Ty) -> Vec<(String, Field, Env)> {
-        let mut out: Vec<(String, Field, Env)> = Vec::new();
-        if matches!(ty, Ty::Array(_)) {
-            out.push((OBJECT.into(), Field { name: "length".into(), ty: Ty::Prim("int"), access: ACC_PUBLIC | ACC_FINAL, enum_constant: false, decl: None, lombok: None }, Env::new()));
+    #[inline]
+    pub fn is_subclass(&self, sub: &str, sup: &str) -> bool {
+        sub == sup || self.ancestors_of(sub).contains(sup)
+    }
+
+    /// Cached O(1) targeted field lookup (zero deep clones!).
+    pub fn find_field(&self, ty: &Ty, name: &str) -> Option<FieldEntry> {
+        if name == "length" && matches!(ty, Ty::Array(_)) {
+            return Some((
+                OBJECT.into(),
+                Rc::new(Field { name: "length".into(), ty: Ty::Prim("int"), access: ACC_PUBLIC | ACC_FINAL, enum_constant: false, decl: None, lombok: None }),
+                self.empty_env.clone(),
+            ));
         }
-        for (m, env) in self.hierarchy(ty) {
+        let key = (ty.clone(), name.to_string());
+        if let Some(hit) = self.field_lookup_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let h = self.hierarchy_rc(ty);
+        let mut res = None;
+        for (m, env) in h.iter() {
+            if let Some(f) = m.field_by_name(name) {
+                res = Some((m.name.clone(), f.clone(), env.clone()));
+                break;
+            }
+        }
+        let mut cache = self.field_lookup_cache.borrow_mut();
+        if cache.len() > 16_000 {
+            cache.clear();
+        }
+        cache.insert(key, res.clone());
+        res
+    }
+
+    /// Cached O(1) targeted method lookup by exact `name` (zero Method/Env deep clones!).
+    pub fn find_methods_named(&self, ty: &Ty, name: &str, statics_only: bool) -> Rc<Vec<MethodEntry>> {
+        let key = (ty.clone(), name.to_string(), statics_only);
+        if let Some(hit) = self.method_lookup_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let mut out: Vec<MethodEntry> = Vec::new();
+        let mut keys: Option<FxHashSet<String>> = None;
+        let mut first_key_owner: Option<(Rc<ClassModel>, usize, Rc<Env>)> = None;
+
+        let h = self.hierarchy_rc(ty);
+        for (m, env) in h.iter() {
+            let idxs = m.methods_named(name);
+            if idxs.is_empty() {
+                continue;
+            }
+            for &idx in idxs {
+                let x = &m.methods[idx];
+                if x.is_ctor() {
+                    continue;
+                }
+                if first_key_owner.is_none() && keys.is_none() {
+                    first_key_owner = Some((m.clone(), idx, env.clone()));
+                    if !statics_only || x.is_static() {
+                        out.push((m.name.clone(), x.clone(), env.clone()));
+                    }
+                    continue;
+                }
+                let set = keys.get_or_insert_with(|| {
+                    let mut s = fx_set_cap(4);
+                    if let Some((fm, fidx, fenv)) = first_key_owner.take() {
+                        s.insert(method_erasure_key(&fm.methods[fidx], &fenv));
+                    }
+                    s
+                });
+                let ek = method_erasure_key(x, env);
+                if set.insert(ek) && (!statics_only || x.is_static()) {
+                    out.push((m.name.clone(), x.clone(), env.clone()));
+                }
+            }
+        }
+        if name == "clone" && matches!(ty, Ty::Array(_)) && !statics_only {
+            out.push((OBJECT.into(), Rc::new(synthetic("clone", vec![], vec![], ty.clone(), ACC_PUBLIC, None)), self.empty_env.clone()));
+        }
+        let rc = if out.is_empty() { self.empty_methods.clone() } else { Rc::new(out) };
+        let mut cache = self.method_lookup_cache.borrow_mut();
+        if cache.len() > 24_000 {
+            cache.clear();
+        }
+        cache.insert(key, rc.clone());
+        rc
+    }
+
+    /// The fields visible on a type: (owner, field, env). Cached for instant member completion.
+    pub fn fields_of(&self, ty: &Ty) -> Rc<Vec<FieldEntry>> {
+        if let Some(hit) = self.all_fields_cache.borrow().get(ty) {
+            return hit.clone();
+        }
+        let mut out: Vec<FieldEntry> = Vec::new();
+        let mut seen = fx_set();
+        if matches!(ty, Ty::Array(_)) {
+            seen.insert("length".to_string());
+            out.push((OBJECT.into(), Rc::new(Field { name: "length".into(), ty: Ty::Prim("int"), access: ACC_PUBLIC | ACC_FINAL, enum_constant: false, decl: None, lombok: None }), self.empty_env.clone()));
+        }
+        let h = self.hierarchy_rc(ty);
+        for (m, env) in h.iter() {
             for f in &m.fields {
-                if !out.iter().any(|(_, g, _)| g.name == f.name) {
+                if seen.insert(f.name.clone()) {
                     out.push((m.name.clone(), f.clone(), env.clone()));
                 }
             }
         }
-        out
+        let rc = Rc::new(out);
+        let mut cache = self.all_fields_cache.borrow_mut();
+        if cache.len() > 2000 {
+            cache.clear();
+        }
+        cache.insert(ty.clone(), rc.clone());
+        rc
     }
 
-    /// The methods visible on a type, overridden ones once: (owner, method, env).
-    pub fn methods_of(&self, ty: &Ty) -> Vec<(String, Method, Env)> {
-        let mut out: Vec<(String, Method, Env)> = Vec::new();
-        let mut keys = HashSet::new();
-        for (m, env) in self.hierarchy(ty) {
+    /// The methods visible on a type, overridden ones once: (owner, method, env). Cached for instant member completion.
+    pub fn methods_of(&self, ty: &Ty) -> Rc<Vec<MethodEntry>> {
+        if let Some(hit) = self.all_methods_cache.borrow().get(ty) {
+            return hit.clone();
+        }
+        let mut out: Vec<MethodEntry> = Vec::new();
+        let mut keys = fx_set_cap(64);
+        let h = self.hierarchy_rc(ty);
+        for (m, env) in h.iter() {
             for x in &m.methods {
                 if x.is_ctor() {
                     continue;
                 }
-                let key = format!("{}({})", x.name, x.params.iter().map(|p| erasure(&p.subst(&env))).collect::<Vec<_>>().join(","));
+                let key = method_erasure_key(x, env);
                 if keys.insert(key) {
                     out.push((m.name.clone(), x.clone(), env.clone()));
                 }
             }
         }
         if let Ty::Array(_) = ty {
-            out.push((OBJECT.into(), synthetic("clone", vec![], vec![], ty.clone(), ACC_PUBLIC, None), Env::new()));
+            out.push((OBJECT.into(), Rc::new(synthetic("clone", vec![], vec![], ty.clone(), ACC_PUBLIC, None)), self.empty_env.clone()));
         }
-        out
+        let rc = Rc::new(out);
+        let mut cache = self.all_methods_cache.borrow_mut();
+        if cache.len() > 2000 {
+            cache.clear();
+        }
+        cache.insert(ty.clone(), rc.clone());
+        rc
     }
 
-    pub fn constructors_of(&self, bin: &str) -> Vec<Method> {
-        self.model(bin).map(|m| m.methods.iter().filter(|x| x.is_ctor()).cloned().collect()).unwrap_or_default()
+    pub fn constructors_of(&self, bin: &str) -> Vec<Rc<Method>> {
+        self.model(bin).map(|m| m.methods_named("<init>").iter().map(|&i| m.methods[i].clone()).collect()).unwrap_or_default()
     }
 
-    /// The single abstract method of a functional interface type, with its env.
-    pub fn sam(&self, ty: &Ty) -> Option<(Method, Env)> {
-        let mut found: Option<(Method, Env)> = None;
-        for (m, env) in self.hierarchy(ty) {
+    /// Cached single abstract method of a functional interface type, with its env.
+    pub fn sam(&self, ty: &Ty) -> Option<(Rc<Method>, Rc<Env>)> {
+        if let Some(hit) = self.sam_cache.borrow().get(ty) {
+            return hit.clone();
+        }
+        let mut found: Option<(Rc<Method>, Rc<Env>)> = None;
+        let h = self.hierarchy_rc(ty);
+        'outer: for (m, env) in h.iter() {
             if m.kind != Kind::Interface {
                 continue;
             }
             for x in &m.methods {
                 if acc_has(x.access, ACC_ABSTRACT) && !acc_has(x.access, ACC_STATIC) && !matches!(x.name.as_str(), "equals" | "hashCode" | "toString") {
                     match &found {
-                        Some((f, _)) if f.name != x.name => return None,
+                        Some((f, _)) if f.name != x.name => {
+                            found = None;
+                            break 'outer;
+                        }
                         Some(_) => {}
                         None => found = Some((x.clone(), env.clone())),
                     }
                 }
             }
         }
+        let mut cache = self.sam_cache.borrow_mut();
+        if cache.len() > 4000 {
+            cache.clear();
+        }
+        cache.insert(ty.clone(), found.clone());
         found
     }
 
     // ------------------------------------------------------------------ expressions
 
+    #[inline]
     pub fn type_of(&self, u: &Unit, n: Node) -> ExprTy {
         self.type_of_d(u, n, 0)
     }
 
+    #[inline]
     fn val(&self, u: &Unit, n: Node, d: u32) -> Ty {
         match self.type_of_d(u, n, d) {
             ExprTy::Val(t) => t,
@@ -903,10 +1799,28 @@ impl World {
     }
 
     fn type_of_d(&self, u: &Unit, n: Node, d: u32) -> ExprTy {
+        let id = n.id();
+        let epoch = self.epoch.get();
+        {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            if let Some(hit) = cache.expr_ty.get(&id) {
+                return hit.clone();
+            }
+        }
         if d > 40 {
             return ExprTy::None;
         }
-        let d = d + 1;
+        let res = self.compute_type_of_d(u, n, d + 1);
+        if d < 38 {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            cache.expr_ty.insert(id, res.clone());
+        }
+        res
+    }
+
+    fn compute_type_of_d(&self, u: &Unit, n: Node, d: u32) -> ExprTy {
         let lit = |s: &str| ExprTy::Val(Ty::class(s));
         match n.kind() {
             "identifier" => match self.resolve_name(u, n, u.t(n), d) {
@@ -921,15 +1835,13 @@ impl World {
                 let name = u.t(f);
                 match self.type_of_d(u, obj, d) {
                     ExprTy::Val(t) => self
-                        .fields_of(&t)
-                        .into_iter()
-                        .find(|(_, x, _)| x.name == name)
+                        .find_field(&t, name)
                         .map_or(ExprTy::None, |(_, x, env)| ExprTy::Val(x.ty.subst(&env).upper())),
                     ExprTy::Type(c) => {
                         if name == "this" {
                             return ExprTy::Val(Ty::class(&c));
                         }
-                        if let Some((_, x, env)) = self.fields_of(&Ty::class(&c)).into_iter().find(|(_, x, _)| x.name == name) {
+                        if let Some((_, x, env)) = self.find_field(&Ty::class(&c), name) {
                             return ExprTy::Val(x.ty.subst(&env).upper());
                         }
                         self.member_type(&c, name, 0).map_or(ExprTy::None, ExprTy::Type)
@@ -990,10 +1902,10 @@ impl World {
             "true" | "false" => ExprTy::Val(Ty::Prim("boolean")),
             "null_literal" => ExprTy::Val(Ty::Null),
             "class_literal" => {
-                let t = named_children(n).first().map_or(Ty::Unknown, |t| self.ty_of_type(u, *t));
+                let t = first_named(n).map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
                 ExprTy::Val(Ty::Class("java.lang.Class".into(), vec![t.boxed()]))
             }
-            "parenthesized_expression" => named_children(n).first().map_or(ExprTy::None, |c| self.type_of_d(u, *c, d)),
+            "parenthesized_expression" => first_named(n).map_or(ExprTy::None, |c| self.type_of_d(u, c, d)),
             "cast_expression" => field(n, "type").map_or(ExprTy::None, |t| ExprTy::Val(self.ty_of_type(u, t))),
             "array_access" => match field(n, "array").map(|a| self.val(u, a, d)) {
                 Some(Ty::Array(e)) => ExprTy::Val(*e),
@@ -1014,7 +1926,7 @@ impl World {
                     _ => {
                         let l = field(n, "left").map_or(Ty::Unknown, |x| self.val(u, x, d));
                         let r = field(n, "right").map_or(Ty::Unknown, |x| self.val(u, x, d));
-                        if op == "+" && (l == Ty::string() || r == Ty::string()) {
+                        if op == "+" && (matches!(&l, Ty::Class(s, _) if s == "java.lang.String") || matches!(&r, Ty::Class(s, _) if s == "java.lang.String")) {
                             return lit("java.lang.String");
                         }
                         ExprTy::Val(numeric(&l, &r))
@@ -1029,12 +1941,17 @@ impl World {
                     field(n, "operand").map_or(ExprTy::None, |x| self.type_of_d(u, x, d))
                 }
             }
-            "update_expression" => named_children(n).first().map_or(ExprTy::None, |x| self.type_of_d(u, *x, d)),
+            "update_expression" => first_named(n).map_or(ExprTy::None, |x| self.type_of_d(u, x, d)),
             "instanceof_expression" => ExprTy::Val(Ty::Prim("boolean")),
             "assignment_expression" => field(n, "left").map_or(ExprTy::None, |x| self.type_of_d(u, x, d)),
             "array_creation_expression" => {
                 let base = field(n, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
-                let dims: usize = named_children(n).iter().filter(|k| matches!(k.kind(), "dimensions_expr" | "dimensions")).map(|k| u.t(*k).matches('[').count()).sum();
+                let mut dims = 0usize;
+                for_each_named(n, |k| {
+                    if matches!(k.kind(), "dimensions_expr" | "dimensions") {
+                        dims += u.t(k).matches('[').count();
+                    }
+                });
                 ExprTy::Val(with_dims(base, dims.max(1)))
             }
             _ => ExprTy::None,
@@ -1052,12 +1969,12 @@ impl World {
             if tn == name {
                 return Ty::Class(name.into(), targs.clone());
             }
-            // ArrayList<> assigned to List<String>: find List in ArrayList's hierarchy
             if let Some(m) = self.model(name) {
                 let own = m.this_type();
-                for (h, env) in self.hierarchy(&own) {
+                let hier = self.hierarchy_rc(&own);
+                for (h, env) in hier.iter() {
                     if &h.name == tn {
-                        let mut bind = Env::new();
+                        let mut bind = fx_map();
                         for (i, (v, _)) in h.tparams.iter().enumerate() {
                             if let (Some(Ty::Var(ov)), Some(a)) = (env.get(v), targs.get(i)) {
                                 bind.insert(ov.clone(), a.clone());
@@ -1072,29 +1989,27 @@ impl World {
     }
 
     /// The method a call refers to, the receiver env, and the argument nodes.
-    pub fn call_target<'t>(&self, u: &'t Unit, n: Node<'t>, d: u32) -> Option<(String, Method, Env, Vec<Node<'t>>)> {
+    pub fn call_target<'t>(&self, u: &'t Unit, n: Node<'t>, d: u32) -> Option<(String, Rc<Method>, Rc<Env>, Vec<Node<'t>>)> {
         let name = u.t(field(n, "name")?);
         let args: Vec<Node> = field(n, "arguments").map(named_children).unwrap_or_default();
         let cands = self.call_candidates(u, n, name, d);
-        let best = self.choose(u, cands, &args, d)?;
+        let best = self.choose(u, &cands, &args, d)?;
         Some((best.0, best.1, best.2, args))
     }
 
     /// All methods a call by `name` could mean, given its receiver.
-    pub fn call_candidates(&self, u: &Unit, call: Node, name: &str, d: u32) -> Vec<(String, Method, Env)> {
-        let by_name = |ty: &Ty, statics_only: bool| -> Vec<(String, Method, Env)> {
-            self.methods_of(ty).into_iter().filter(|(_, m, _)| m.name == name && (!statics_only || m.is_static())).collect()
-        };
+    pub fn call_candidates(&self, u: &Unit, call: Node, name: &str, d: u32) -> Rc<Vec<MethodEntry>> {
         match field(call, "object") {
             Some(obj) => match self.type_of_d(u, obj, d) {
-                ExprTy::Val(t) => by_name(&t, false),
-                ExprTy::Type(c) => by_name(&Ty::class(&c), false),
-                _ => vec![],
+                ExprTy::Val(t) => self.find_methods_named(&t, name, false),
+                ExprTy::Type(c) => self.find_methods_named(&Ty::class(&c), name, false),
+                _ => self.empty_methods.clone(),
             },
             None => {
-                for c in self.enclosing_classes(u, call) {
-                    let Some(m) = self.model(&c) else { continue };
-                    let found = by_name(&m.this_type(), false);
+                let encl = self.enclosing_classes(u, call);
+                for c in encl.iter() {
+                    let Some(m) = self.model(c) else { continue };
+                    let found = self.find_methods_named(&m.this_type(), name, false);
                     if !found.is_empty() {
                         return found;
                     }
@@ -1103,50 +2018,61 @@ impl World {
                 for (c, mem) in &u.ctx.statics {
                     if mem == name || mem == "*" {
                         if let Some(b) = self.index.lookup_dotted(c) {
-                            out.extend(by_name(&Ty::class(&b), true));
+                            let ms = self.find_methods_named(&Ty::class(&b), name, true);
+                            out.extend(ms.iter().cloned());
                         }
                     }
                 }
-                out
+                if out.is_empty() { self.empty_methods.clone() } else { Rc::new(out) }
             }
         }
     }
 
-    fn choose(&self, u: &Unit, cands: Vec<(String, Method, Env)>, args: &[Node], d: u32) -> Option<(String, Method, Env)> {
+    fn choose(&self, u: &Unit, cands: &[MethodEntry], args: &[Node], d: u32) -> Option<MethodEntry> {
         if cands.len() <= 1 {
-            return cands.into_iter().next();
+            return cands.first().cloned();
         }
         let n = args.len();
         let fits = |m: &Method| m.params.len() == n || (m.varargs && n + 1 >= m.params.len());
-        let fitting: Vec<_> = cands.iter().filter(|(_, m, _)| fits(m)).cloned().collect();
-        if fitting.len() == 1 {
-            return fitting.into_iter().next();
-        }
-        let pool = if fitting.is_empty() { cands } else { fitting };
-        let arg_tys: Vec<Ty> = args.iter().map(|a| if a.kind() == "lambda_expression" { Ty::Unknown } else { self.val(u, *a, d) }).collect();
-        pool.into_iter()
-            .map(|c| {
-                let mut score = if c.1.params.len() == n { 1 } else { 0 };
-                for (i, at) in arg_tys.iter().enumerate() {
-                    let Some(p) = c.1.params.get(i.min(c.1.params.len().saturating_sub(1))) else { break };
-                    let p = p.subst(&c.2);
-                    score += self.compat(&p, at);
+        let mut fit_count = 0usize;
+        let mut first_fit = 0usize;
+        for (i, (_, m, _)) in cands.iter().enumerate() {
+            if fits(m) {
+                if fit_count == 0 {
+                    first_fit = i;
                 }
-                (score, c)
-            })
-            .max_by_key(|(s, _)| *s)
-            .map(|(_, c)| c)
+                fit_count += 1;
+            }
+        }
+        if fit_count == 1 {
+            return Some(cands[first_fit].clone());
+        }
+        let arg_tys: Vec<Ty> = args.iter().map(|a| if a.kind() == "lambda_expression" { Ty::Unknown } else { self.val(u, *a, d) }).collect();
+        let mut best_score = i32::MIN;
+        let mut best_idx = None;
+        for (idx, c) in cands.iter().enumerate() {
+            if fit_count > 0 && !fits(&c.1) {
+                continue;
+            }
+            let mut score = if c.1.params.len() == n { 1 } else { 0 };
+            for (i, at) in arg_tys.iter().enumerate() {
+                let Some(p) = c.1.params.get(i.min(c.1.params.len().saturating_sub(1))) else { break };
+                let p = if c.2.is_empty() { p.clone() } else { p.subst(&c.2) };
+                score += self.compat(&p, at);
+            }
+            if score >= best_score {
+                best_score = score;
+                best_idx = Some(idx);
+            }
+        }
+        best_idx.map(|i| cands[i].clone())
     }
 
     fn compat(&self, p: &Ty, a: &Ty) -> i32 {
         match (p, a) {
             (_, Ty::Unknown) | (_, Ty::Unresolved(_)) => 0,
             (Ty::Prim(x), Ty::Prim(y)) => {
-                if x == y {
-                    3
-                } else {
-                    1
-                }
+                if x == y { 3 } else { 1 }
             }
             (Ty::Class(pn, _), Ty::Class(an, _)) => {
                 if pn == an {
@@ -1158,18 +2084,10 @@ impl World {
                 }
             }
             (Ty::Class(pn, _), Ty::Prim(_)) => {
-                if a.boxed().class_name() == Some(pn) || pn == OBJECT {
-                    1
-                } else {
-                    -2
-                }
+                if a.boxed().class_name() == Some(pn) || pn == OBJECT { 1 } else { -2 }
             }
             (Ty::Prim(_), Ty::Class(an, _)) => {
-                if p.boxed().class_name() == Some(an) {
-                    1
-                } else {
-                    -2
-                }
+                if p.boxed().class_name() == Some(an) { 1 } else { -2 }
             }
             (Ty::Var(_), _) => 1,
             (Ty::Array(_), Ty::Array(_)) => 2,
@@ -1180,11 +2098,11 @@ impl World {
 
     /// Bindings of a generic method's own type variables, from its arguments.
     fn infer(&self, u: &Unit, m: &Method, env: &Env, args: &[Node], d: u32) -> Env {
-        let mut out = Env::new();
+        let mut out = fx_map();
         if m.tparams.is_empty() || d > 20 {
             return out;
         }
-        let vars: HashSet<String> = m.tparams.iter().map(|(v, _)| v.clone()).collect();
+        let vars: FxHashSet<&str> = m.tparams.iter().map(|(v, _)| v.as_str()).collect();
         for (i, a) in args.iter().enumerate() {
             let Some(p) = m.params.get(i.min(m.params.len().saturating_sub(1))) else { break };
             let mut p = p.subst(env);
@@ -1196,7 +2114,6 @@ impl World {
                 }
             }
             if a.kind() == "lambda_expression" {
-                // the lambda's result binds the functional interface's result variable
                 let Some((sam, senv)) = self.sam(&p.upper()) else { continue };
                 let Some(body) = field(*a, "body") else { continue };
                 if body.kind() == "block" {
@@ -1215,12 +2132,12 @@ impl World {
         out
     }
 
-    fn unify(&self, p: &Ty, a: &Ty, vars: &HashSet<String>, out: &mut Env) {
+    fn unify(&self, p: &Ty, a: &Ty, vars: &FxHashSet<&str>, out: &mut Env) {
         if !a.is_known() || *a == Ty::Null {
             return;
         }
         match p {
-            Ty::Var(v) if vars.contains(v) => {
+            Ty::Var(v) if vars.contains(v.as_str()) => {
                 out.entry(v.clone()).or_insert_with(|| a.boxed());
             }
             Ty::Wild(Some((_, b))) => self.unify(b, a, vars, out),
@@ -1232,7 +2149,7 @@ impl World {
             Ty::Class(pn, pargs) if !pargs.is_empty() => {
                 let view = match a {
                     Ty::Class(an, _) if an == pn => Some(a.clone()),
-                    Ty::Class(..) => self.hierarchy(a).into_iter().find(|(m, _)| &m.name == pn).map(|(m, env)| m.this_type().subst(&env)),
+                    Ty::Class(..) => self.hierarchy_rc(a).iter().find(|(m, _)| &m.name == pn).map(|(m, env)| m.this_type().subst(env)),
                     _ => None,
                 };
                 if let Some(Ty::Class(_, aargs)) = view {
@@ -1248,21 +2165,44 @@ impl World {
     // ------------------------------------------------------------------ names
 
     /// What a simple name used at `n` refers to: local, field, type or package.
+    /// Memoized per identifier AST node in `UnitCache::ident_sym`!
     pub fn resolve_name(&self, u: &Unit, n: Node, name: &str, d: u32) -> Option<Sym> {
+        let id = n.id();
+        let epoch = self.epoch.get();
+        if d < 35 {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            if let Some(hit) = cache.ident_sym.get(&id) {
+                return hit.clone();
+            }
+        }
+        let res = self.compute_resolve_name(u, n, name, d);
+        if d < 35 {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            cache.ident_sym.insert(id, res.clone());
+        }
+        res
+    }
+
+    fn compute_resolve_name(&self, u: &Unit, n: Node, name: &str, d: u32) -> Option<Sym> {
         if let Some(l) = self.find_local(u, n, name, d) {
             return Some(l);
         }
-        for c in self.enclosing_classes(u, n) {
-            let Some(m) = self.model(&c) else { continue };
-            if let Some((owner, f, env)) = self.fields_of(&m.this_type()).into_iter().find(|(_, f, _)| f.name == name) {
+        let encl = self.enclosing_classes(u, n);
+        for c in encl.iter() {
+            let Some(m) = self.model(c) else { continue };
+            if let Some((owner, f, env)) = self.find_field(&m.this_type(), name) {
                 return Some(Sym::Field { owner, field: f, env });
             }
         }
         for (c, mem) in &u.ctx.statics {
             if mem == name || mem == "*" {
                 if let Some(b) = self.index.lookup_dotted(c) {
-                    if let Some((owner, f, env)) = self.fields_of(&Ty::class(&b)).into_iter().find(|(_, f, _)| f.name == name && acc_has(f.access, ACC_STATIC)) {
-                        return Some(Sym::Field { owner, field: f, env });
+                    if let Some((owner, f, env)) = self.find_field(&Ty::class(&b), name) {
+                        if acc_has(f.access, ACC_STATIC) {
+                            return Some(Sym::Field { owner, field: f, env });
+                        }
                     }
                 }
             }
@@ -1270,174 +2210,127 @@ impl World {
         if let Ok(Ty::Class(c, _)) = self.resolve_simple(u, n, name) {
             return Some(Sym::Type(c));
         }
-        let prefix = format!("{name}.");
-        if self.index.packages.contains(name) || self.index.packages.iter().any(|p| p.starts_with(&prefix)) {
+        if self.index.is_package_prefix(name) {
             return Some(Sym::Pkg(name.to_string()));
         }
         None
     }
 
     /// A local variable or parameter named `name` visible at `n`.
+    /// O(1) lookup via `UnitScopeIndex::locals_by_name` — ZERO `Node::parent()` calls!
     pub fn find_local(&self, u: &Unit, n: Node, name: &str, d: u32) -> Option<Sym> {
+        let scopes = u.scopes();
+        let decls = scopes.locals_by_name.get(name)?;
         let pos = n.start_byte();
-        let mut cur = n.parent();
-        let mut child = n;
-        let local = |ty: Ty, decl: Node| Some(Sym::Local { name: name.to_string(), ty, decl: (decl.start_byte(), decl.end_byte()) });
-        while let Some(c) = cur {
-            match c.kind() {
-                "block" | "constructor_body" | "switch_block_statement_group" | "program" => {
-                    for s in named_children(c) {
-                        if s.start_byte() >= pos {
-                            break;
-                        }
-                        if s.kind() == "local_variable_declaration" {
-                            if let Some(r) = self.declarator_local(u, s, name, d, pos) {
-                                return Some(r);
-                            }
-                        }
-                    }
-                }
-                "for_statement" => {
-                    for s in named_children(c) {
-                        if s.kind() == "local_variable_declaration" && s.end_byte() <= pos {
-                            if let Some(r) = self.declarator_local(u, s, name, d, pos) {
-                                return Some(r);
-                            }
-                        }
-                    }
-                }
-                "enhanced_for_statement" => {
-                    if let Some(nn) = field(c, "name").filter(|x| u.t(*x) == name) {
-                        if child.id() != nn.id() {
-                            let t = field(c, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
-                            let t = if t.is_known() { t } else { field(c, "value").map_or(Ty::Unknown, |v| self.element_type(&self.val(u, v, d))) };
-                            return local(t, nn);
-                        }
-                    }
-                }
-                "catch_clause" => {
-                    for p in named_children(c).into_iter().filter(|p| p.kind() == "catch_formal_parameter") {
-                        if let Some(nn) = field(p, "name").filter(|x| u.t(*x) == name) {
-                            let t = named_children(p).into_iter().find(|k| k.kind() == "catch_type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
-                            return local(t, nn);
-                        }
-                    }
-                }
-                "try_with_resources_statement" => {
-                    if let Some(rs) = field(c, "resources") {
-                        for r in named_children(rs) {
-                            if r.start_byte() >= pos {
-                                break;
-                            }
-                            if let Some(nn) = field(r, "name").filter(|x| u.t(*x) == name) {
-                                let t = field(r, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
-                                let t = if t.is_known() { t } else { field(r, "value").map_or(Ty::Unknown, |v| self.val(u, v, d)) };
-                                return local(t, nn);
-                            }
-                        }
-                    }
-                }
-                "lambda_expression" => {
-                    if let Some(ps) = field(c, "parameters") {
-                        let list: Vec<Node> = match ps.kind() {
-                            "identifier" => vec![ps],
-                            _ => named_children(ps),
-                        };
-                        for (i, p) in list.iter().enumerate() {
-                            let (nn, declared) = match p.kind() {
-                                "identifier" => (Some(*p), None),
-                                "formal_parameter" => (field(*p, "name"), field(*p, "type")),
-                                _ => (None, None),
-                            };
-                            if let Some(nn) = nn.filter(|x| u.t(*x) == name) {
-                                let t = declared.map(|t| self.ty_of_type(u, t)).filter(|t| t.is_known()).unwrap_or_else(|| self.lambda_param(u, c, i, d));
-                                return local(t, nn);
-                            }
-                        }
-                    }
-                }
-                "method_declaration" | "constructor_declaration" | "compact_constructor_declaration" => {
-                    if let Some(ps) = field(c, "parameters") {
-                        for p in named_children(ps) {
-                            let nn = match p.kind() {
-                                "formal_parameter" => field(p, "name"),
-                                "spread_parameter" => named_children(p).into_iter().find(|k| k.kind() == "variable_declarator").and_then(|v| field(v, "name")),
-                                _ => None,
-                            };
-                            if let Some(nn) = nn.filter(|x| u.t(*x) == name) {
-                                let (tys, _, _) = self.params(u, Some(ps));
-                                let idx = named_children(ps).iter().position(|k| k.id() == p.id()).unwrap_or(0);
-                                return local(tys.get(idx).cloned().unwrap_or(Ty::Unknown), nn);
-                            }
-                        }
-                    }
-                    if c.kind() == "compact_constructor_declaration" {
-                        // the record's components
-                    }
-                    // pattern variables anywhere earlier in the body
-                    if let Some(body) = field(c, "body") {
-                        if let Some(r) = self.pattern_local(u, body, name, pos) {
-                            return Some(r);
-                        }
-                    }
-                    return None;
-                }
-                "class_body" | "interface_body" | "enum_body" => {
-                    // initializer blocks and field initializers: pattern variables only
-                    return None;
-                }
-                _ => {}
-            }
-            child = c;
-            cur = c.parent();
-        }
-        None
-    }
+        let n_end = n.end_byte();
+        let owner_body = scopes.innermost_body(pos);
 
-    fn declarator_local(&self, u: &Unit, decl: Node, name: &str, d: u32, pos: usize) -> Option<Sym> {
-        for v in named_children(decl).into_iter().filter(|v| v.kind() == "variable_declarator") {
-            let Some(nn) = field(v, "name") else { continue };
-            if u.t(nn) != name || nn.start_byte() >= pos {
+        // Pick the innermost visible declaration in the same class body (non-pattern beats pattern).
+        let mut best: Option<&LocalDecl> = None;
+        for cand in decls {
+            if cand.owner_body != owner_body {
                 continue;
             }
-            let t = field(decl, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
-            let t = if t.is_known() || field(decl, "type").map_or(true, |t| u.t(t) != "var") {
-                with_dims(t, field(v, "dimensions").map_or(0, |x| u.t(x).matches('[').count()))
-            } else {
-                field(v, "value").map_or(Ty::Unknown, |x| self.val(u, x, d))
-            };
-            return Some(Sym::Local { name: name.to_string(), ty: t, decl: (nn.start_byte(), nn.end_byte()) });
-        }
-        None
-    }
-
-    fn pattern_local(&self, u: &Unit, body: Node, name: &str, pos: usize) -> Option<Sym> {
-        let mut stack = vec![body];
-        while let Some(n) = stack.pop() {
-            if n.start_byte() > pos {
+            if pos < cand.vis_start || pos > cand.vis_end {
                 continue;
             }
-            match n.kind() {
-                "instanceof_expression" => {
-                    if let (Some(nn), Some(t)) = (field(n, "name"), field(n, "right")) {
-                        if u.t(nn) == name && nn.end_byte() <= pos {
-                            return Some(Sym::Local { name: name.into(), ty: self.ty_of_type(u, t), decl: (nn.start_byte(), nn.end_byte()) });
-                        }
-                    }
-                }
-                "type_pattern" => {
-                    let kids = named_children(n);
-                    if let (Some(t), Some(nn)) = (kids.first(), kids.last()) {
-                        if nn.kind() == "identifier" && u.t(*nn) == name && nn.end_byte() <= pos {
-                            return Some(Sym::Local { name: name.into(), ty: self.ty_of_type(u, *t), decl: (nn.start_byte(), nn.end_byte()) });
-                        }
-                    }
-                }
-                _ => {}
+            // Don't match an enhanced-for variable on its own declaration name
+            if matches!(cand.kind, LocalKind::EnhancedFor { .. }) && pos == cand.name_start && n_end == cand.name_end {
+                continue;
             }
-            stack.extend(named_children(n));
+            match best {
+                None => best = Some(cand),
+                Some(b) => {
+                    let cand_better = match (b.is_pattern, cand.is_pattern) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        _ => (cand.vis_end - cand.vis_start) < (b.vis_end - b.vis_start),
+                    };
+                    if cand_better {
+                        best = Some(cand);
+                    }
+                }
+            }
         }
-        None
+        let decl = best?;
+        let key = (decl.name_start, decl.name_end);
+        let epoch = self.epoch.get();
+        {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            if let Some(hit) = cache.local_ty.get(&key) {
+                return Some(Sym::Local { name: name.to_string(), ty: hit.clone(), decl: key });
+            }
+        }
+        let ty = self.resolve_local_decl_ty(u, decl, d);
+        if d < 35 {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            cache.local_ty.insert(key, ty.clone());
+        }
+        Some(Sym::Local { name: name.to_string(), ty, decl: key })
+    }
+
+    fn resolve_local_decl_ty(&self, u: &Unit, decl: &LocalDecl, d: u32) -> Ty {
+        let root = u.root();
+        match decl.kind {
+            LocalKind::VarDecl { decl_start, decl_end, declarator_start, declarator_end, is_var, dims } => {
+                let Some(dn) = root.descendant_for_byte_range(decl_start, decl_end) else { return Ty::Unknown };
+                let t = field(dn, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
+                if t.is_known() || !is_var {
+                    with_dims(t, dims)
+                } else {
+                    root.descendant_for_byte_range(declarator_start, declarator_end)
+                        .and_then(|v| field(v, "value"))
+                        .map_or(Ty::Unknown, |x| self.val(u, x, d))
+                }
+            }
+            LocalKind::FormalParam { param_start, param_end, is_spread, dims } => {
+                let Some(p) = root.descendant_for_byte_range(param_start, param_end) else { return Ty::Unknown };
+                if is_spread {
+                    let t = find_named(p, |k| is_type_kind(k.kind())).map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
+                    Ty::Array(Box::new(t))
+                } else {
+                    let t = field(p, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
+                    with_dims(t, dims)
+                }
+            }
+            LocalKind::EnhancedFor { stmt_start, stmt_end } => {
+                let Some(c) = root.descendant_for_byte_range(stmt_start, stmt_end) else { return Ty::Unknown };
+                let t = field(c, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
+                if t.is_known() {
+                    t
+                } else {
+                    field(c, "value").map_or(Ty::Unknown, |v| self.element_type(&self.val(u, v, d)))
+                }
+            }
+            LocalKind::CatchParam { param_start, param_end } => {
+                let Some(p) = root.descendant_for_byte_range(param_start, param_end) else { return Ty::Unknown };
+                find_named(p, |k| k.kind() == "catch_type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t))
+            }
+            LocalKind::Resource { res_start, res_end } => {
+                let Some(r) = root.descendant_for_byte_range(res_start, res_end) else { return Ty::Unknown };
+                let t = field(r, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
+                if t.is_known() { t } else { field(r, "value").map_or(Ty::Unknown, |v| self.val(u, v, d)) }
+            }
+            LocalKind::LambdaParam { lambda_start, lambda_end, index, has_type, param_start, param_end } => {
+                if has_type {
+                    if let Some(p) = root.descendant_for_byte_range(param_start, param_end) {
+                        if let Some(tn) = field(p, "type") {
+                            let t = self.ty_of_type(u, tn);
+                            if t.is_known() {
+                                return t;
+                            }
+                        }
+                    }
+                }
+                let Some(lam) = root.descendant_for_byte_range(lambda_start, lambda_end) else { return Ty::Unknown };
+                self.lambda_param(u, lam, index, d)
+            }
+            LocalKind::Pattern { type_start, type_end } => {
+                root.descendant_for_byte_range(type_start, type_end).map_or(Ty::Unknown, |t| self.ty_of_type(u, t))
+            }
+        }
     }
 
     /// Element type of an array or Iterable.
@@ -1445,7 +2338,8 @@ impl World {
         if let Ty::Array(e) = t {
             return (**e).clone();
         }
-        for (m, env) in self.hierarchy(t) {
+        let h = self.hierarchy_rc(t);
+        for (m, env) in h.iter() {
             if m.name == "java.lang.Iterable" {
                 return env.get("T").cloned().map_or(Ty::object(), |x| x.upper());
             }
@@ -1454,20 +2348,33 @@ impl World {
     }
 
     /// The type of a lambda's i-th parameter, from where the lambda is passed or assigned.
+    /// Memoized per `(lambda.id(), i)` in `UnitCache`!
     fn lambda_param(&self, u: &Unit, lambda: Node, i: usize, d: u32) -> Ty {
-        let target = self.lambda_target(u, lambda, d);
-        let Some(t) = target else { return Ty::Unknown };
-        match self.sam(&t.upper()) {
-            Some((m, env)) => m.params.get(i).map_or(Ty::Unknown, |p| {
-                let r = p.subst(&env).upper();
-                if r.contains_var() {
-                    Ty::Unknown
-                } else {
-                    r
-                }
-            }),
-            None => Ty::Unknown,
+        let key = (lambda.id(), i);
+        let epoch = self.epoch.get();
+        if d < 35 {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            if let Some(hit) = cache.lambda_param.get(&key) {
+                return hit.clone();
+            }
         }
+        let res = match self.lambda_target(u, lambda, d) {
+            None => Ty::Unknown,
+            Some(t) => match self.sam(&t.upper()) {
+                Some((m, env)) => m.params.get(i).map_or(Ty::Unknown, |p| {
+                    let r = p.subst(&env).upper();
+                    if r.contains_var() { Ty::Unknown } else { r }
+                }),
+                None => Ty::Unknown,
+            },
+        };
+        if d < 35 {
+            let mut cache = u.cache.borrow_mut();
+            cache.ensure_epoch(epoch);
+            cache.lambda_param.insert(key, res.clone());
+        }
+        res
     }
 
     fn lambda_target(&self, u: &Unit, lambda: Node, d: u32) -> Option<Ty> {
@@ -1475,41 +2382,36 @@ impl World {
         match p.kind() {
             "argument_list" => {
                 let call = p.parent()?;
-                let idx = named_children(p).iter().position(|k| k.id() == lambda.id())?;
                 let args = named_children(p);
-                let (cands, recv_env): (Vec<(String, Method, Env)>, Option<Env>) = match call.kind() {
-                    "method_invocation" => (self.call_candidates(u, call, u.t(field(call, "name")?), d), None),
+                let idx = args.iter().position(|k| k.id() == lambda.id())?;
+                let cands: Rc<Vec<MethodEntry>> = match call.kind() {
+                    "method_invocation" => self.call_candidates(u, call, u.t(field(call, "name")?), d),
                     "object_creation_expression" => {
                         let t = self.ty_of_type(u, field(call, "type")?);
                         let name = t.class_name()?.to_string();
                         let m = self.model(&name)?;
                         let env = self.env_of(&m, if let Ty::Class(_, a) = &t { a } else { &[] });
-                        (self.constructors_of(&name).into_iter().map(|c| (name.clone(), c, env.clone())).collect(), Some(env))
+                        Rc::new(self.constructors_of(&name).into_iter().map(|c| (name.clone(), c, env.clone())).collect())
                     }
                     _ => return None,
                 };
-                let _ = recv_env;
-                let fitting: Vec<_> = cands
-                    .into_iter()
-                    .filter(|(_, m, _)| m.params.len() == args.len() || (m.varargs && args.len() + 1 >= m.params.len()))
-                    .collect();
-                let (_, m, env) = fitting.into_iter().find(|(_, m, env)| {
-                    m.params.get(idx).map_or(false, |pt| self.sam(&pt.subst(env).upper()).is_some())
+                let (_, m, env) = cands.iter().find(|(_, m, env)| {
+                    (m.params.len() == args.len() || (m.varargs && args.len() + 1 >= m.params.len()))
+                        && m.params.get(idx).map_or(false, |pt| self.sam(&pt.subst(env).upper()).is_some())
                 })?;
-                // method type variables bound by the other arguments
-                let others: Vec<Node> = args.iter().enumerate().filter(|(j, _)| *j != idx).map(|(_, a)| *a).filter(|a| a.kind() != "lambda_expression").collect();
-                let mut menv = Env::new();
+                let mut menv = fx_map();
                 if !m.tparams.is_empty() {
-                    let vars: HashSet<String> = m.tparams.iter().map(|(v, _)| v.clone()).collect();
-                    for a in others {
-                        let j = args.iter().position(|k| k.id() == a.id()).unwrap_or(0);
-                        if let Some(pt) = m.params.get(j) {
-                            let at = self.val(u, a, d);
-                            self.unify(&pt.subst(&env), &at, &vars, &mut menv);
+                    let vars: FxHashSet<&str> = m.tparams.iter().map(|(v, _)| v.as_str()).collect();
+                    for (j, &a) in args.iter().enumerate() {
+                        if j != idx && a.kind() != "lambda_expression" {
+                            if let Some(pt) = m.params.get(j) {
+                                let at = self.val(u, a, d);
+                                self.unify(&pt.subst(env), &at, &vars, &mut menv);
+                            }
                         }
                     }
                 }
-                Some(m.params.get(idx)?.subst(&env).subst(&menv))
+                Some(m.params.get(idx)?.subst(env).subst(&menv))
             }
             "variable_declarator" => {
                 let lv = p.parent()?;
@@ -1538,7 +2440,6 @@ impl World {
         if dot == 0 {
             return None;
         }
-        // `x\n    .foo()`: the receiver may end before whitespace
         let mut dot = dot;
         while dot > 0 && u.text.as_bytes()[dot - 1].is_ascii_whitespace() {
             dot -= 1;
@@ -1548,7 +2449,6 @@ impl World {
         }
         let mut n = u.root().descendant_for_byte_range(dot - 1, dot)?;
         if n.end_byte() != dot {
-            // the leaf may be the `.` itself or whitespace: try the byte before
             n = u.root().descendant_for_byte_range(dot - 1, dot - 1)?;
         }
         if n.end_byte() != dot || n.kind() == "." {
@@ -1590,15 +2490,15 @@ impl World {
             "method_invocation" if is("name") => {
                 let all = self.call_candidates(u, parent, name, 0);
                 let args: Vec<Node> = field(parent, "arguments").map(named_children).unwrap_or_default();
-                let (owner, method, env) = self.choose(u, all.clone(), &args, 0)?;
+                let (owner, method, env) = self.choose(u, &all, &args, 0)?;
                 Some(Sym::Method { owner, method, env, all })
             }
             "field_access" if is("field") => {
                 let obj = field(parent, "object")?;
                 match self.type_of(u, obj) {
-                    ExprTy::Val(t) => self.fields_of(&t).into_iter().find(|(_, f, _)| f.name == name).map(|(owner, field, env)| Sym::Field { owner, field, env }),
+                    ExprTy::Val(t) => self.find_field(&t, name).map(|(owner, field, env)| Sym::Field { owner, field, env }),
                     ExprTy::Type(c) => {
-                        if let Some((owner, field, env)) = self.fields_of(&Ty::class(&c)).into_iter().find(|(_, f, _)| f.name == name) {
+                        if let Some((owner, field, env)) = self.find_field(&Ty::class(&c), name) {
                             return Some(Sym::Field { owner, field, env });
                         }
                         self.member_type(&c, name, 0).map(Sym::Type)
@@ -1611,18 +2511,18 @@ impl World {
                 }
             }
             "method_declaration" | "constructor_declaration" | "annotation_type_element_declaration" if is("name") => {
-                let owner = self.enclosing_classes(u, parent).into_iter().next()?;
+                let owner = self.enclosing_classes(u, parent).first()?.clone();
                 let m = self.model(&owner)?;
                 let method = m.methods.iter().find(|x| x.decl.as_ref().map_or(false, |dd| dd.start == n.start_byte() && dd.path == u.path))?.clone();
-                Some(Sym::Method { owner, method: method.clone(), env: Env::new(), all: vec![] })
+                Some(Sym::Method { owner, method, env: self.empty_env.clone(), all: self.empty_methods.clone() })
             }
             "variable_declarator" if is("name") => {
                 let g = parent.parent()?;
                 if matches!(g.kind(), "field_declaration" | "constant_declaration") {
-                    let owner = self.enclosing_classes(u, g).into_iter().next()?;
+                    let owner = self.enclosing_classes(u, g).first()?.clone();
                     let m = self.model(&owner)?;
-                    let f = m.fields.iter().find(|f| f.name == name)?.clone();
-                    return Some(Sym::Field { owner, field: f, env: Env::new() });
+                    let f = m.field_by_name(name)?.clone();
+                    return Some(Sym::Field { owner, field: f, env: self.empty_env.clone() });
                 }
                 self.find_local(u, n, name, 0).or_else(|| {
                     let t = field(g, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
@@ -1630,16 +2530,14 @@ impl World {
                 })
             }
             "enum_constant" if is("name") => {
-                let owner = self.enclosing_classes(u, parent).into_iter().next()?;
-                let f = self.model(&owner)?.fields.iter().find(|f| f.name == name)?.clone();
-                Some(Sym::Field { owner, field: f, env: Env::new() })
+                let owner = self.enclosing_classes(u, parent).first()?.clone();
+                let f = self.model(&owner)?.field_by_name(name)?.clone();
+                Some(Sym::Field { owner, field: f, env: self.empty_env.clone() })
             }
             "formal_parameter" | "catch_formal_parameter" | "enhanced_for_statement" | "resource" | "inferred_parameters" | "lambda_expression" | "instanceof_expression" | "type_pattern" => {
-                // a declaration: look it up from just after it
-                let probe = n;
-                self.find_local_decl(u, probe, name)
+                self.find_local_decl(u, n, name)
             }
-            k if syntax::is_type_decl(k) && is("name") => self.enclosing_classes(u, n).into_iter().next().map(Sym::Type),
+            k if syntax::is_type_decl(k) && is("name") => self.enclosing_classes(u, n).first().cloned().map(Sym::Type),
             "record_declaration" => None,
             "method_reference" => {
                 let kids = named_children(parent);
@@ -1653,7 +2551,7 @@ impl World {
                             _ => return None,
                         },
                     };
-                    let all: Vec<_> = self.methods_of(&ty).into_iter().filter(|(_, m, _)| m.name == name).collect();
+                    let all = self.find_methods_named(&ty, name, false);
                     let (owner, method, env) = all.first()?.clone();
                     return Some(Sym::Method { owner, method, env, all });
                 }
@@ -1668,14 +2566,13 @@ impl World {
                 match self.index.lookup_dotted(dotted) {
                     Some(b) => Some(Sym::Type(b)),
                     None => {
-                        // a static member: Foo.bar
                         if let Some((c, mem)) = dotted.rsplit_once('.') {
                             if let Some(b) = self.index.lookup_dotted(c) {
                                 let ty = Ty::class(&b);
-                                if let Some((owner, field, env)) = self.fields_of(&ty).into_iter().find(|(_, f, _)| f.name == mem) {
+                                if let Some((owner, field, env)) = self.find_field(&ty, mem) {
                                     return Some(Sym::Field { owner, field, env });
                                 }
-                                let all: Vec<_> = self.methods_of(&ty).into_iter().filter(|(_, m, _)| m.name == mem).collect();
+                                let all = self.find_methods_named(&ty, mem, false);
                                 if let Some((owner, method, env)) = all.first().cloned() {
                                     return Some(Sym::Method { owner, method, env, all });
                                 }
@@ -1706,14 +2603,12 @@ impl World {
                 if parent.kind() == "object_creation_expression" {
                     return None;
                 }
-                // `new Foo(...)` has its name as a type; a bare identifier is an expression
                 self.resolve_name(u, n, name, 0)
             }
         }
     }
 
     fn find_local_decl(&self, u: &Unit, n: Node, name: &str) -> Option<Sym> {
-        // pretend the use is right after the declaration, inside the same scope
         let scope = syntax::ancestor(n, |k| matches!(k, "block" | "lambda_expression" | "method_declaration" | "constructor_declaration" | "catch_clause" | "enhanced_for_statement" | "try_with_resources_statement"))?;
         let probe = descendant_after(scope, n.end_byte()).unwrap_or(n);
         match self.find_local(u, probe, name, 0) {
@@ -1723,6 +2618,56 @@ impl World {
                 Some(Sym::Local { name: name.into(), ty: t, decl: (n.start_byte(), n.end_byte()) })
             }
         }
+    }
+}
+
+#[inline]
+fn method_erasure_key(x: &Method, env: &Env) -> String {
+    if x.params.is_empty() {
+        let mut s = String::with_capacity(x.name.len() + 2);
+        s.push_str(&x.name);
+        s.push_str("()");
+        return s;
+    }
+    let mut s = String::with_capacity(x.name.len() + x.params.len() * 16 + 2);
+    s.push_str(&x.name);
+    s.push('(');
+    for (i, p) in x.params.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        push_erasure(&mut s, p, env);
+    }
+    s.push(')');
+    s
+}
+
+fn push_erasure(out: &mut String, t: &Ty, env: &Env) {
+    match t {
+        Ty::Var(v) => match env.get(v) {
+            Some(mapped) => push_erasure_plain(out, mapped),
+            None => out.push_str(OBJECT),
+        },
+        Ty::Class(n, _) => out.push_str(n),
+        Ty::Array(e) => {
+            push_erasure(out, e, env);
+            out.push_str("[]");
+        }
+        Ty::Prim(p) => out.push_str(p),
+        _ => out.push_str(&erasure(&t.subst(env))),
+    }
+}
+
+fn push_erasure_plain(out: &mut String, t: &Ty) {
+    match t {
+        Ty::Class(n, _) => out.push_str(n),
+        Ty::Array(e) => {
+            push_erasure_plain(out, e);
+            out.push_str("[]");
+        }
+        Ty::Var(_) => out.push_str(OBJECT),
+        Ty::Prim(p) => out.push_str(p),
+        other => out.push_str(&other.display()),
     }
 }
 
@@ -1740,7 +2685,14 @@ fn descendant_after(scope: Node, pos: usize) -> Option<Node> {
             continue;
         }
         let mut c = n.walk();
-        stack.extend(n.children(&mut c));
+        if c.goto_first_child() {
+            loop {
+                stack.push(c.node());
+                if !c.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
     }
     best
 }
@@ -1754,7 +2706,6 @@ fn parent_root(n: Node) -> Node {
             break;
         }
     }
-    // leftmost leaf
     let mut l = cur;
     while let Some(c) = l.named_child(0) {
         l = c;
@@ -1763,26 +2714,32 @@ fn parent_root(n: Node) -> Node {
 }
 
 pub fn find_type_decl<'t>(u: &'t Unit, bin: &str) -> Option<Node<'t>> {
-    let rest = if u.ctx.package.is_empty() { bin } else { bin.strip_prefix(&format!("{}.", u.ctx.package))? };
+    let rest = if u.ctx.package.is_empty() {
+        bin
+    } else {
+        bin.strip_prefix(u.ctx.package.as_str())?.strip_prefix('.')?
+    };
     let mut scope = u.root();
     let mut found = None;
     for part in rest.split('$') {
         let mut next = None;
-        let mut bodies = vec![scope];
+        let mut bodies = Vec::with_capacity(2);
         if let Some(b) = field(scope, "body") {
-            bodies = vec![b];
-            for x in named_children(b) {
+            bodies.push(b);
+            for_each_named(b, |x| {
                 if x.kind() == "enum_body_declarations" {
                     bodies.push(x);
                 }
-            }
+            });
+        } else {
+            bodies.push(scope);
         }
         for b in bodies {
-            for c in named_children(b) {
+            for_each_named(b, |c| {
                 if syntax::is_type_decl(c.kind()) && field(c, "name").map_or(false, |n| u.t(n) == part) {
                     next = Some(c);
                 }
-            }
+            });
         }
         scope = next?;
         found = Some(scope);
@@ -1790,6 +2747,7 @@ pub fn find_type_decl<'t>(u: &'t Unit, bin: &str) -> Option<Node<'t>> {
     found
 }
 
+#[inline]
 pub fn is_type_kind(k: &str) -> bool {
     matches!(
         k,
@@ -1797,10 +2755,12 @@ pub fn is_type_kind(k: &str) -> bool {
     )
 }
 
+#[inline]
 pub fn with_dims(t: Ty, dims: usize) -> Ty {
     (0..dims).fold(t, |acc, _| Ty::Array(Box::new(acc)))
 }
 
+#[inline]
 pub fn acc_has(a: u16, f: u16) -> bool {
     a & f != 0
 }
@@ -1854,8 +2814,8 @@ pub fn erasure(t: &Ty) -> String {
 }
 
 fn numeric(l: &Ty, r: &Ty) -> Ty {
-    let rank = |t: &Ty| match t.clone() {
-        Ty::Prim(p) => ["byte", "short", "char", "int", "long", "float", "double"].iter().position(|x| *x == p).map_or(3, |i| i.max(3)),
+    let rank = |t: &Ty| match t {
+        Ty::Prim(p) => ["byte", "short", "char", "int", "long", "float", "double"].iter().position(|x| x == p).map_or(3, |i| i.max(3)),
         Ty::Class(n, _) => match n.as_str() {
             "java.lang.Long" => 4,
             "java.lang.Float" => 5,
@@ -1870,7 +2830,7 @@ fn numeric(l: &Ty, r: &Ty) -> Ty {
 
 /// A method's own type variables left unbound read as Object.
 fn erase_unbound(t: &Ty, m: &Method) -> Ty {
-    if m.tparams.is_empty() {
+    if m.tparams.is_empty() || !t.contains_var() {
         return t.clone();
     }
     let env: Env = m.tparams.iter().map(|(v, _)| (v.clone(), Ty::object())).collect();

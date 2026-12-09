@@ -3,10 +3,11 @@
 //! Class names are binary names with dots: `java.util.Map$Entry`.
 
 use crate::classfile::{self, RawClass, RawMember};
-use std::collections::HashMap;
+use crate::fast::{fx_map_cap, FxHashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Prim(&'static str),
     Class(String, Vec<Ty>),
@@ -22,28 +23,34 @@ pub enum Ty {
 
 pub const PRIMS: [&str; 9] = ["int", "long", "boolean", "double", "float", "char", "byte", "short", "void"];
 
+#[inline]
 pub fn prim(name: &str) -> Option<Ty> {
     PRIMS.iter().find(|p| **p == name).map(|p| Ty::Prim(p))
 }
 
 impl Ty {
+    #[inline]
     pub fn class(name: &str) -> Ty {
         Ty::Class(name.to_string(), Vec::new())
     }
 
+    #[inline]
     pub fn object() -> Ty {
         Ty::class("java.lang.Object")
     }
 
+    #[inline]
     pub fn string() -> Ty {
         Ty::class("java.lang.String")
     }
 
+    #[inline]
     pub fn is_known(&self) -> bool {
         !matches!(self, Ty::Unknown | Ty::Unresolved(_))
     }
 
     /// The class name of a class type, after wildcards and boxing.
+    #[inline]
     pub fn class_name(&self) -> Option<&str> {
         match self {
             Ty::Class(n, _) => Some(n),
@@ -57,14 +64,20 @@ impl Ty {
         match self {
             Ty::Prim(p) => p.to_string(),
             Ty::Class(n, args) => {
-                let mut s = simple_name(n).to_string();
-                if let Some(outer_end) = n.rfind('$') {
+                let mut s = if let Some(outer_end) = n.rfind('$') {
                     let outer = &n[..outer_end];
-                    s = format!("{}.{}", simple_name(outer), simple_name(&n[outer_end + 1..]));
-                }
+                    format!("{}.{}", simple_name(outer), simple_name(&n[outer_end + 1..]))
+                } else {
+                    simple_name(n).to_string()
+                };
                 if !args.is_empty() {
                     s.push('<');
-                    s.push_str(&args.iter().map(|a| a.display()).collect::<Vec<_>>().join(", "));
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            s.push_str(", ");
+                        }
+                        s.push_str(&a.display());
+                    }
                     s.push('>');
                 }
                 s
@@ -84,7 +97,16 @@ impl Ty {
     pub fn qualified(&self) -> String {
         match self {
             Ty::Class(n, args) if !args.is_empty() => {
-                format!("{}<{}>", dotted(n), args.iter().map(|a| a.qualified()).collect::<Vec<_>>().join(", "))
+                let mut out = dotted(n);
+                out.push('<');
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&a.qualified());
+                }
+                out.push('>');
+                out
             }
             Ty::Class(n, _) => dotted(n),
             Ty::Array(e) => format!("{}[]", e.qualified()),
@@ -93,13 +115,18 @@ impl Ty {
     }
 
     /// Replaces type variables.
-    pub fn subst(&self, env: &HashMap<String, Ty>) -> Ty {
+    pub fn subst(&self, env: &FxHashMap<String, Ty>) -> Ty {
         if env.is_empty() {
             return self.clone();
         }
         match self {
             Ty::Var(v) => env.get(v).cloned().unwrap_or_else(|| self.clone()),
-            Ty::Class(n, args) => Ty::Class(n.clone(), args.iter().map(|a| a.subst(env)).collect()),
+            Ty::Class(n, args) => {
+                if args.is_empty() {
+                    return Ty::Class(n.clone(), Vec::new());
+                }
+                Ty::Class(n.clone(), args.iter().map(|a| a.subst(env)).collect())
+            }
             Ty::Array(e) => Ty::Array(Box::new(e.subst(env))),
             Ty::Wild(Some((ext, b))) => Ty::Wild(Some((*ext, Box::new(b.subst(env))))),
             _ => self.clone(),
@@ -107,6 +134,7 @@ impl Ty {
     }
 
     /// What a value of this type reads as: `? extends T` -> T, `?` -> Object.
+    #[inline]
     pub fn upper(&self) -> Ty {
         match self {
             Ty::Wild(Some((_, b))) => b.upper(),
@@ -132,6 +160,7 @@ impl Ty {
         }
     }
 
+    #[inline]
     pub fn contains_var(&self) -> bool {
         match self {
             Ty::Var(_) => true,
@@ -144,6 +173,7 @@ impl Ty {
 }
 
 /// `java.util.Map$Entry` -> `Entry`, `java.lang.String` -> `String`.
+#[inline]
 pub fn simple_name(n: &str) -> &str {
     let n = n.split('#').next().unwrap_or(n);
     let i = n.rfind(['.', '$']).map_or(0, |i| i + 1);
@@ -152,6 +182,9 @@ pub fn simple_name(n: &str) -> &str {
 
 /// `a.B$C#120` (a local class) -> `a.B.C`.
 pub fn dotted(n: &str) -> String {
+    if !n.contains(['$', '#']) {
+        return n.to_string();
+    }
     let mut out = String::with_capacity(n.len());
     let mut skip = false;
     for ch in n.chars() {
@@ -168,6 +201,7 @@ pub fn dotted(n: &str) -> String {
     out
 }
 
+#[inline]
 pub fn package_of(n: &str) -> &str {
     let top = n.find('$').map_or(n, |i| &n[..i]);
     top.rfind('.').map_or("", |i| &top[..i])
@@ -216,13 +250,15 @@ pub struct Method {
 }
 
 impl Method {
+    #[inline]
     pub fn is_ctor(&self) -> bool {
         self.name == "<init>"
     }
+    #[inline]
     pub fn is_static(&self) -> bool {
         self.access & classfile::ACC_STATIC != 0
     }
-    pub fn param_label(&self, i: usize, env: &HashMap<String, Ty>) -> String {
+    pub fn param_label(&self, i: usize, env: &FxHashMap<String, Ty>) -> String {
         let mut t = self.params[i].subst(env).display();
         if self.varargs && i + 1 == self.params.len() {
             if let Some(s) = t.strip_suffix("[]") {
@@ -244,17 +280,43 @@ pub struct ClassModel {
     pub tparams: Vec<(String, Ty)>,
     pub sup: Option<Ty>,
     pub ifaces: Vec<Ty>,
-    pub fields: Vec<Field>,
-    pub methods: Vec<Method>,
+    pub fields: Vec<Rc<Field>>,
+    pub methods: Vec<Rc<Method>>,
     /// Binary names of member classes.
     pub nested: Vec<String>,
     pub decl: Option<Decl>,
     /// Is it a static member class (or top level)?
     #[allow(dead_code)] // kept for nested-class completion
     pub is_static: bool,
+    /// O(1) field lookup by name -> index in `fields`.
+    pub fields_by_name: FxHashMap<String, usize>,
+    /// O(1) method lookup by name -> indices in `methods`.
+    pub methods_by_name: FxHashMap<String, Vec<usize>>,
 }
 
 impl ClassModel {
+    /// Builds the O(1) member lookup maps once after all fields/methods (including Lombok) are added.
+    pub fn build_indices(&mut self) {
+        self.fields_by_name = fx_map_cap(self.fields.len());
+        for (i, f) in self.fields.iter().enumerate() {
+            self.fields_by_name.entry(f.name.clone()).or_insert(i);
+        }
+        self.methods_by_name = fx_map_cap(self.methods.len());
+        for (i, m) in self.methods.iter().enumerate() {
+            self.methods_by_name.entry(m.name.clone()).or_default().push(i);
+        }
+    }
+
+    #[inline]
+    pub fn field_by_name(&self, name: &str) -> Option<&Rc<Field>> {
+        self.fields_by_name.get(name).map(|&i| &self.fields[i])
+    }
+
+    #[inline]
+    pub fn methods_named(&self, name: &str) -> &[usize] {
+        self.methods_by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
     /// The type of `this` inside the class: `Foo<T>` with its own variables.
     pub fn this_type(&self) -> Ty {
         Ty::Class(self.name.clone(), self.tparams.iter().map(|(n, _)| Ty::Var(n.clone())).collect())
@@ -269,6 +331,7 @@ struct Sig<'a> {
 }
 
 impl<'a> Sig<'a> {
+    #[inline]
     fn peek(&self) -> u8 {
         *self.b.get(self.i).unwrap_or(&0)
     }
@@ -277,7 +340,10 @@ impl<'a> Sig<'a> {
         while self.i < self.b.len() && !stops.contains(&self.b[self.i]) {
             self.i += 1;
         }
-        String::from_utf8_lossy(&self.b[s..self.i]).into_owned()
+        match std::str::from_utf8(&self.b[s..self.i]) {
+            Ok(v) => v.to_string(),
+            Err(_) => String::from_utf8_lossy(&self.b[s..self.i]).into_owned(),
+        }
     }
 
     fn tparams(&mut self) -> Vec<(String, Ty)> {
@@ -358,9 +424,22 @@ impl<'a> Sig<'a> {
                     break;
                 }
                 self.i += 1; // ';'
-                Ty::Class(name.replace('/', "."), args)
+                slash_to_dot(&mut name);
+                Ty::Class(name, args)
             }
             _ => Ty::Unknown,
+        }
+    }
+}
+
+#[inline]
+fn slash_to_dot(s: &mut String) {
+    // SAFETY: replacing ASCII '/' with ASCII '.' preserves UTF-8 validity.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            if *b == b'/' {
+                *b = b'.';
+            }
         }
     }
 }
@@ -385,7 +464,9 @@ pub fn parse_field_sig(s: &str) -> Ty {
 }
 
 fn binary(n: &str) -> String {
-    n.replace('/', ".")
+    let mut s = n.to_string();
+    slash_to_dot(&mut s);
+    s
 }
 
 /// Builds the model of a class file.
@@ -436,13 +517,15 @@ pub fn from_class(raw: RawClass) -> ClassModel {
         .fields
         .iter()
         .filter(|f| visible(f))
-        .map(|f| Field {
-            name: f.name.clone(),
-            ty: parse_field_sig(f.signature.as_deref().unwrap_or(&f.desc)),
-            access: f.access,
-            enum_constant: f.access & ACC_ENUM != 0,
-            decl: None,
-            lombok: None,
+        .map(|f| {
+            Rc::new(Field {
+                name: f.name.clone(),
+                ty: parse_field_sig(f.signature.as_deref().unwrap_or(&f.desc)),
+                access: f.access,
+                enum_constant: f.access & ACC_ENUM != 0,
+                decl: None,
+                lombok: None,
+            })
         })
         .collect();
     let methods = raw
@@ -457,13 +540,29 @@ pub fn from_class(raw: RawClass) -> ClassModel {
                 if sparams.len() == params.len() || m.name != "<init>" {
                     tp = stp;
                     params = sparams;
-                    return mk_method(m, tp, params, sret);
+                    return Rc::new(mk_method(m, tp, params, sret));
                 }
             }
-            mk_method(m, tp, params, ret)
+            Rc::new(mk_method(m, tp, params, ret))
         })
         .collect();
-    ClassModel { name, kind, access, tparams, sup, ifaces, fields, methods, nested, decl: None, is_static }
+    let mut m = ClassModel {
+        name,
+        kind,
+        access,
+        tparams,
+        sup,
+        ifaces,
+        fields,
+        methods,
+        nested,
+        decl: None,
+        is_static,
+        fields_by_name: fx_map_cap(0),
+        methods_by_name: fx_map_cap(0),
+    };
+    m.build_indices();
+    m
 }
 
 fn mk_method(m: &RawMember, tparams: Vec<(String, Ty)>, params: Vec<Ty>, ret: Ty) -> Method {
@@ -484,7 +583,7 @@ fn mk_method(m: &RawMember, tparams: Vec<(String, Ty)>, params: Vec<Ty>, ret: Ty
         throws: if m.signature.as_deref().map_or(false, |s| s.contains('^')) {
             Vec::new()
         } else {
-            m.throws.iter().map(|t| Ty::class(&t.replace('/', "."))).collect()
+            m.throws.iter().map(|t| Ty::class(&binary(t))).collect()
         },
     }
 }

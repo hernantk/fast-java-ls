@@ -7,6 +7,7 @@ macro_rules! log {
 mod analysis;
 mod check;
 mod classfile;
+mod fast;
 mod features;
 mod index;
 mod model;
