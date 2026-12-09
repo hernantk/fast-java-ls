@@ -60,7 +60,7 @@ impl Ty {
                 let mut s = simple_name(n).to_string();
                 if let Some(outer_end) = n.rfind('$') {
                     let outer = &n[..outer_end];
-                    s = format!("{}.{}", simple_name(outer), &n[outer_end + 1..]);
+                    s = format!("{}.{}", simple_name(outer), simple_name(&n[outer_end + 1..]));
                 }
                 if !args.is_empty() {
                     s.push('<');
@@ -84,9 +84,9 @@ impl Ty {
     pub fn qualified(&self) -> String {
         match self {
             Ty::Class(n, args) if !args.is_empty() => {
-                format!("{}<{}>", n.replace('$', "."), args.iter().map(|a| a.qualified()).collect::<Vec<_>>().join(", "))
+                format!("{}<{}>", dotted(n), args.iter().map(|a| a.qualified()).collect::<Vec<_>>().join(", "))
             }
-            Ty::Class(n, _) => n.replace('$', "."),
+            Ty::Class(n, _) => dotted(n),
             Ty::Array(e) => format!("{}[]", e.qualified()),
             _ => self.display(),
         }
@@ -145,8 +145,27 @@ impl Ty {
 
 /// `java.util.Map$Entry` -> `Entry`, `java.lang.String` -> `String`.
 pub fn simple_name(n: &str) -> &str {
+    let n = n.split('#').next().unwrap_or(n);
     let i = n.rfind(['.', '$']).map_or(0, |i| i + 1);
     &n[i..]
+}
+
+/// `a.B$C#120` (a local class) -> `a.B.C`.
+pub fn dotted(n: &str) -> String {
+    let mut out = String::with_capacity(n.len());
+    let mut skip = false;
+    for ch in n.chars() {
+        match ch {
+            '#' => skip = true,
+            '$' | '.' => {
+                skip = false;
+                out.push('.');
+            }
+            _ if skip => {}
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub fn package_of(n: &str) -> &str {

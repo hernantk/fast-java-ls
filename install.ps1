@@ -1,14 +1,42 @@
 # Builds fast-java-ls (server jar + native launcher) and installs it in
-# %LOCALAPPDATA%\fast-java-ls\bin. With -RegisterOpenIDEA it also writes the OpenIDEA
-# override %APPDATA%\ai.l0ng.openidea\languages\java.toml (restart OpenIDEA afterwards).
+# %LOCALAPPDATA%\fast-java-ls\bin. With -Native it builds the Rust server instead
+# (fast-java-ls-native.exe, no JVM), installed beside the other one.
+# With -RegisterOpenIDEA it also writes the OpenIDEA override
+# %APPDATA%\ai.l0ng.openidea\languages\java.toml for the server it built
+# (restart OpenIDEA afterwards).
 #
-#   powershell -ExecutionPolicy Bypass -File install.ps1 [-RegisterOpenIDEA] [-JavaHome <JDK 21+>]
+#   powershell -ExecutionPolicy Bypass -File install.ps1 [-Native] [-RegisterOpenIDEA] [-JavaHome <JDK 21+>]
 param(
+    [switch]$Native,
     [switch]$RegisterOpenIDEA,
     [string]$JavaHome = $env:FJLS_JAVA_HOME
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$bin = Join-Path $env:LOCALAPPDATA 'fast-java-ls\bin'
+# a short target folder: the MSVC linker fails on long paths
+$target = Join-Path $env:TEMP 'fjls-cargo'
+$env:CARGO_TARGET_DIR = $target
+
+function Register-OpenIDEA([string]$exe) {
+    $langs = Join-Path $env:APPDATA 'ai.l0ng.openidea\languages'
+    New-Item -ItemType Directory -Force $langs | Out-Null
+    $toml = (Get-Content -Raw -Encoding UTF8 (Join-Path $here 'openidea\java.toml')).Replace('@FJLS_EXE@', $exe)
+    [IO.File]::WriteAllText((Join-Path $langs 'java.toml'), $toml, (New-Object Text.UTF8Encoding $false))
+    Write-Host "registered $exe in $langs\java.toml: restart OpenIDEA"
+}
+
+if ($Native) {
+    cargo build --release --manifest-path (Join-Path $here 'native\Cargo.toml')
+    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+    New-Item -ItemType Directory -Force $bin | Out-Null
+    Copy-Item (Join-Path $target 'release\fast-java-ls-native.exe') $bin -Force
+    $exe = Join-Path $bin 'fast-java-ls-native.exe'
+    & $exe --version
+    Write-Host "installed: $exe"
+    if ($RegisterOpenIDEA) { Register-OpenIDEA $exe }
+    return
+}
 
 if (-not $JavaHome) {
     $runtimes = Join-Path $env:LOCALAPPDATA 'ai.l0ng.openidea\language-server-runtimes'
@@ -36,14 +64,11 @@ $manifest = Join-Path $srv 'build\MANIFEST.MF'
 & $jar --create --file $jarFile --manifest $manifest -C $classes .
 if ($LASTEXITCODE -ne 0) { throw 'jar failed' }
 
-# 2. launcher (a short target folder: the MSVC linker fails on long paths)
-$target = Join-Path $env:TEMP 'fjls-cargo'
-$env:CARGO_TARGET_DIR = $target
+# 2. launcher
 cargo build --release --manifest-path (Join-Path $here 'launcher\Cargo.toml')
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
 # 3. install
-$bin = Join-Path $env:LOCALAPPDATA 'fast-java-ls\bin'
 New-Item -ItemType Directory -Force $bin | Out-Null
 Copy-Item (Join-Path $target 'release\fast-java-ls.exe') $bin -Force
 Copy-Item $jarFile $bin -Force
@@ -52,10 +77,4 @@ $exe = Join-Path $bin 'fast-java-ls.exe'
 Write-Host "installed: $exe"
 
 # 4. OpenIDEA
-if ($RegisterOpenIDEA) {
-    $langs = Join-Path $env:APPDATA 'ai.l0ng.openidea\languages'
-    New-Item -ItemType Directory -Force $langs | Out-Null
-    $toml = (Get-Content -Raw -Encoding UTF8 (Join-Path $here 'openidea\java.toml')).Replace('@FJLS_EXE@', $exe)
-    [IO.File]::WriteAllText((Join-Path $langs 'java.toml'), $toml, (New-Object Text.UTF8Encoding $false))
-    Write-Host "registered in $langs\java.toml: restart OpenIDEA"
-}
+if ($RegisterOpenIDEA) { Register-OpenIDEA $exe }

@@ -158,6 +158,16 @@ impl World {
                 let bytes = self.index.class_bytes(loc)?;
                 Some(model::from_class(classfile::parse(&bytes)?))
             }
+            None if bin.contains('#') => {
+                // a local class: Outer$Name#offset
+                let top = bin.split('$').next()?;
+                let Some(Loc::Source(id)) = self.index.classes.get(top).copied() else { return None };
+                let unit = self.unit_of_file(id)?;
+                let off: usize = bin.rsplit('#').next()?.parse().ok()?;
+                let leaf = unit.root().descendant_for_byte_range(off, off)?;
+                let node = syntax::ancestor(leaf, |k| syntax::is_type_decl(k)).filter(|d| d.start_byte() == off)?;
+                Some(self.source_model(&unit, node, bin))
+            }
             None => {
                 // a Lombok builder of a source class
                 let (outer, _) = bin.rsplit_once('$')?;
@@ -535,29 +545,59 @@ impl World {
 
     // ------------------------------------------------------------------ type names
 
-    /// Binary names of the classes around a node, innermost first.
+    /// Binary names of the classes around a node, innermost first. A local class is
+    /// `Outer$Name#offset`.
     pub fn enclosing_classes(&self, u: &Unit, n: Node) -> Vec<String> {
         let mut chain = Vec::new();
         let mut cur = Some(n);
         while let Some(c) = cur {
-            if syntax::is_type_decl(c.kind()) {
-                if let Some(name) = field(c, "name") {
-                    chain.push(u.t(name).to_string());
-                }
+            if syntax::is_type_decl(c.kind()) && field(c, "name").is_some() {
+                chain.push(c);
             }
             cur = c.parent();
         }
-        let mut out = Vec::new();
-        let mut prefix = if u.ctx.package.is_empty() { String::new() } else { format!("{}.", u.ctx.package) };
-        for (i, s) in chain.iter().rev().enumerate() {
-            if i > 0 {
-                prefix.push('$');
-            }
-            prefix.push_str(s);
-            out.push(prefix.clone());
+        let mut out: Vec<String> = Vec::new();
+        for c in chain.iter().rev() {
+            let name = u.t(field(*c, "name").unwrap());
+            let local = c.parent().map_or(false, |p| !matches!(p.kind(), "program" | "class_body" | "interface_body" | "enum_body" | "enum_body_declarations" | "annotation_type_body"));
+            let bin = match out.last() {
+                None => {
+                    if u.ctx.package.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{}.{name}", u.ctx.package)
+                    }
+                }
+                Some(prev) if local => format!("{prev}${name}#{}", c.start_byte()),
+                Some(prev) => format!("{prev}${name}"),
+            };
+            out.push(bin);
         }
         out.reverse();
         out
+    }
+
+    /// A class declared in a block before `n`: `record Row(...)` inside a method.
+    fn local_type(&self, u: &Unit, n: Node, name: &str) -> Option<String> {
+        let pos = n.start_byte();
+        let mut cur = n.parent();
+        while let Some(c) = cur {
+            if matches!(c.kind(), "block" | "constructor_body" | "switch_block_statement_group") {
+                for s in named_children(c) {
+                    if s.start_byte() >= pos && !(s.start_byte() <= pos && pos < s.end_byte()) {
+                        break;
+                    }
+                    if syntax::is_type_decl(s.kind()) && field(s, "name").map_or(false, |x| u.t(x) == name) {
+                        return self.enclosing_classes(u, s).into_iter().next();
+                    }
+                }
+            }
+            if matches!(c.kind(), "class_body" | "program") && c.parent().map_or(true, |p| p.parent().map_or(true, |g| !matches!(g.kind(), "block" | "constructor_body"))) {
+                // stop at member classes; local classes see the enclosing block
+            }
+            cur = c.parent();
+        }
+        None
     }
 
     fn type_var_in_scope(&self, u: &Unit, n: Node, name: &str) -> bool {
@@ -603,6 +643,9 @@ impl World {
     pub fn resolve_simple(&self, u: &Unit, n: Node, name: &str) -> Result<Ty, bool> {
         if self.type_var_in_scope(u, n, name) {
             return Ok(Ty::Var(name.to_string()));
+        }
+        if let Some(l) = self.local_type(u, n, name) {
+            return Ok(Ty::class(&l));
         }
         for e in self.enclosing_classes(u, n) {
             if model::simple_name(&e) == name {
@@ -714,17 +757,15 @@ impl World {
     // ------------------------------------------------------------------ members
 
     fn env_of(&self, m: &ClassModel, args: &[Ty]) -> Env {
+        // `?` and raw types read as the variable's bound, its own variables left as `?`
+        let own: Env = m.tparams.iter().map(|(v, _)| (v.clone(), Ty::Wild(None))).collect();
         let mut env = Env::new();
         for (i, (v, bound)) in m.tparams.iter().enumerate() {
             let t = match args.get(i) {
+                Some(Ty::Wild(None)) | None => bound.subst(&own),
+                // a lambda for `Consumer<? super T>` takes a T
+                Some(Ty::Wild(Some((false, b)))) => (**b).clone(),
                 Some(a) => a.clone(),
-                None => {
-                    if bound.contains_var() {
-                        Ty::object()
-                    } else {
-                        bound.clone()
-                    }
-                }
             };
             env.insert(v.clone(), t);
         }
@@ -914,6 +955,10 @@ impl World {
                     ExprTy::Val(ty)
                 }
                 None => ExprTy::None,
+            },
+            "type_identifier" | "scoped_type_identifier" | "generic_type" => match self.ty_of_type(u, n) {
+                Ty::Class(c, _) => ExprTy::Type(c),
+                _ => ExprTy::None,
             },
             "this" => self.enclosing_classes(u, n).first().and_then(|c| self.model(c)).map_or(ExprTy::None, |m| ExprTy::Val(m.this_type())),
             "super" => self
@@ -1432,7 +1477,7 @@ impl World {
                 let _ = recv_env;
                 let fitting: Vec<_> = cands
                     .into_iter()
-                    .filter(|(_, m, _)| (m.params.len() == args.len() || m.varargs) && m.params.get(idx.min(m.params.len().saturating_sub(1))).map_or(false, |pt| self.sam(&pt.subst(&Env::new()).upper()).is_some() || matches!(pt, Ty::Class(..))))
+                    .filter(|(_, m, _)| m.params.len() == args.len() || (m.varargs && args.len() + 1 >= m.params.len()))
                     .collect();
                 let (_, m, env) = fitting.into_iter().find(|(_, m, env)| {
                     m.params.get(idx).map_or(false, |pt| self.sam(&pt.subst(env).upper()).is_some())
@@ -1479,6 +1524,14 @@ impl World {
         if dot == 0 {
             return None;
         }
+        // `x\n    .foo()`: the receiver may end before whitespace
+        let mut dot = dot;
+        while dot > 0 && u.text.as_bytes()[dot - 1].is_ascii_whitespace() {
+            dot -= 1;
+        }
+        if dot == 0 {
+            return None;
+        }
         let mut n = u.root().descendant_for_byte_range(dot - 1, dot)?;
         if n.end_byte() != dot {
             // the leaf may be the `.` itself or whitespace: try the byte before
@@ -1492,6 +1545,8 @@ impl World {
                 p.kind(),
                 "field_access"
                     | "method_invocation"
+                    | "argument_list"
+                    | "type_arguments"
                     | "parenthesized_expression"
                     | "array_access"
                     | "object_creation_expression"

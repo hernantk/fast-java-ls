@@ -56,10 +56,12 @@ Esse `java.toml` substitui a definição Java embutida do OpenIDEA por inteiro: 
 
 Enquanto o fast-java-ls está instalado, o jdtls (que é `fallback`) não inicia. Run continua
 funcionando: sem jdtls, o OpenIDEA compila com Maven/Gradle e lê o classpath do modelo de build.
-O depurador Java, porém, roda dentro do jdtls ou do java-analyzer. Para um projeto que você
-precise depurar, escolha outro servidor em
-**Settings › Languages & Frameworks › Language Servers › Language server for Java** (vale para
-o projeto ou globalmente).
+O depurador Java, porém, roda dentro do jdtls ou do java-analyzer. O `java.toml` declara o
+java-analyzer ao lado do fast-java-ls, limitado a `folding-range`: instale-o em
+**Settings › Languages & Frameworks › Language Servers** e o OpenIDEA passa a depurar com
+`java-analyzer dap`, enquanto completion, diagnósticos e o resto continuam com o fast-java-ls.
+Sem o java-analyzer instalado, escolha outro servidor nessa mesma tela
+(**Language server for Java**) para os projetos que precisar depurar.
 
 ### Variáveis de ambiente
 
