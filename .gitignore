@@ -1,0 +1,6 @@
+server/build/
+launcher/target/
+test/sample/target/
+__pycache__/
+*.class
+*.jsa

@@ -1,0 +1,16 @@
+[package]
+name = "fast-java-ls"
+version = "0.1.0"
+edition = "2021"
+description = "Starts the fast-java-ls Java language server on a suitable JDK"
+
+[[bin]]
+name = "fast-java-ls"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
