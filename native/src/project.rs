@@ -143,10 +143,6 @@ impl Project {
         out
     }
 
-    pub fn is_source(&self, file: &Path) -> bool {
-        let k = text::key(file);
-        self.source_roots.iter().any(|r| k.starts_with(&(text::key(r) + "/")))
-    }
 
     fn detect_release(&self) -> u32 {
         let host = self.jdk.as_ref().map_or(21, |j| j.version);
@@ -351,12 +347,6 @@ impl Project {
         Some(Command::new("mvn"))
     }
 
-    pub fn lombok_jar(&self) -> Option<&PathBuf> {
-        self.classpath.iter().find(|p| {
-            let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            n.starts_with("lombok-") && n.ends_with(".jar") && !n.starts_with("lombok-mapstruct")
-        })
-    }
 }
 
 fn find_file(dir: &Path, name: &str, depth: u32, out: &mut Vec<PathBuf>) {

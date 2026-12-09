@@ -248,6 +248,7 @@ pub struct ClassModel {
     pub nested: Vec<String>,
     pub decl: Option<Decl>,
     /// Is it a static member class (or top level)?
+    #[allow(dead_code)] // kept for nested-class completion
     pub is_static: bool,
 }
 

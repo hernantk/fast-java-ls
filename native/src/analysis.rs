@@ -93,7 +93,8 @@ impl World {
         for c in &self.index.file_classes[id as usize] {
             m.remove(c);
             let builder_prefix = format!("{c}$");
-            m.retain(|k, _| !(k.starts_with(&builder_prefix) && k.ends_with("Builder")));
+            // Lombok builders and local classes (`Outer$Name#offset`) come from this file too
+            m.retain(|k, _| !(k.starts_with(&builder_prefix) && (k.ends_with("Builder") || k.contains('#'))));
         }
     }
 
@@ -584,16 +585,13 @@ impl World {
         while let Some(c) = cur {
             if matches!(c.kind(), "block" | "constructor_body" | "switch_block_statement_group") {
                 for s in named_children(c) {
-                    if s.start_byte() >= pos && !(s.start_byte() <= pos && pos < s.end_byte()) {
+                    if s.start_byte() > pos {
                         break;
                     }
                     if syntax::is_type_decl(s.kind()) && field(s, "name").map_or(false, |x| u.t(x) == name) {
                         return self.enclosing_classes(u, s).into_iter().next();
                     }
                 }
-            }
-            if matches!(c.kind(), "class_body" | "program") && c.parent().map_or(true, |p| p.parent().map_or(true, |g| !matches!(g.kind(), "block" | "constructor_body"))) {
-                // stop at member classes; local classes see the enclosing block
             }
             cur = c.parent();
         }

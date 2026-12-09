@@ -86,6 +86,9 @@ recursos; `FJLS_TEST_ROOT` e `FJLS_TEST_FILE` apontam para outro projeto.
 cria arquivos na cópia e confere o build incremental.
 `smoke.py` abre alguns arquivos de qualquer projeto e mostra os erros de cada um.
 `bench.py` mede o tempo até a primeira completion útil, latências e memória.
+`check_project.py <raiz> [--calls N] -- <comando>` abre todos os arquivos de um projeto que
+compila: conta erros (todos falsos), a cobertura de tipagem da completion e a memória.
+`probe.py` mostra o hover de cada nome das linhas escolhidas, para achar onde a tipagem falha.
 
 ## Desempenho
 
@@ -125,6 +128,52 @@ Como a memória fica baixa:
   latência mensurável.
 
 Não há teto de heap. Para pôr um, use `FJLS_JAVA_OPTS=-Xmx1g`.
+
+## Servidor nativo (Rust, sem JVM)
+
+`native/` é uma segunda implementação, em Rust, para gastar menos memória: não sobe JVM nem
+javac. Instale com `install.ps1 -Native` (gera `fast-java-ls-native.exe` ao lado do outro;
+com `-RegisterOpenIDEA` o OpenIDEA passa a usá-lo).
+
+Como funciona:
+- **Parser**: tree-sitter-java, por arquivo, a cada edição.
+- **Índice só de nomes**: classes do JDK lidas do `lib/ct.sym` (na versão do `pom.xml`), dos
+  jars do classpath e dos fontes do projeto (inclusive `generated-sources`). Os membros de
+  uma classe só são lidos (do `.class` ou do fonte) quando alguém pede.
+- **Tipagem própria**: genéricos, inferência de tipo de método, lambdas, `var`, diamond,
+  pattern matching, records, enums, classes locais e Lombok emulado (`@Getter`, `@Setter`,
+  `@Data`, `@Value`, `@Builder`, construtores, loggers, `@With`).
+- O classpath vem do Maven do mesmo jeito (cache em `%LOCALAPPDATA%\fast-java-ls\native`). Na
+  primeira abertura de um projeto o Maven roda uma vez; depois, só quando o `pom.xml` muda.
+- Ainda precisa de um JDK instalado (para `ct.sym` e `src.zip`), mas não o executa.
+
+Recursos: os mesmos de completion, hover (com javadoc), definition (projeto, `-sources.jar`,
+`src.zip`), references, highlight, rename, symbols e signature help. Diferenças em relação à
+versão Java:
+- diagnósticos só de sintaxe e de tipos, anotações e imports não encontrados: sem os erros de
+  tipo do javac (método inexistente, tipos incompatíveis) e sem lint;
+- sem "import não usado" e sem organizar imports; a única code action é importar uma classe;
+- `test_incremental.py` não se aplica (não há build).
+
+Medido em cópias de dois projetos Spring Boot 3 com Lombok, com `test/check_project.py`, que
+abre cada arquivo, espera os diagnósticos e pede completion em até 5 chamadas `x.metodo(` por
+arquivo (memória do processo e dos filhos, classpath já em cache):
+
+| | Java | nativo |
+| --- | ---: | ---: |
+| 262 arquivos: tempo total | 79–114 s | 2,1 s |
+| 262 arquivos: pico de memória | 1187–1316 MB | 45 MB |
+| 262 arquivos: parado depois | 394–497 MB | 45 MB |
+| erros falsos | 0 | 0 |
+
+No `bench.py` (mesmo arquivo e passos da tabela de desempenho acima): primeira completion útil
+em 0,5 s, completion/hover/definition em 0–1 ms, memória parada 30 MB (Java 289 MB, jdtls
+1195 MB). Na primeira abertura, com o Maven calculando o classpath, o pico chega a 252 MB, quase
+tudo do Maven, e a primeira completion útil sai em 3,5 s.
+
+Com 15 chamadas por arquivo, a completion depois do ponto ofereceu o método chamado em 97–99%
+dos casos nos três projetos medidos (262, 278 e 987 arquivos); o que falta são sobretudo method
+references com genéricos e nomes de classe totalmente qualificados no meio de expressões.
 
 ## Limitações
 

@@ -21,7 +21,6 @@ const KEYWORDS: &[&str] = &[
 
 // LSP kinds
 const K_METHOD: u32 = 2;
-const K_CTOR: u32 = 4;
 const K_FIELD: u32 = 5;
 const K_VAR: u32 = 6;
 const K_CLASS: u32 = 7;

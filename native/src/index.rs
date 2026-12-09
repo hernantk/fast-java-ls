@@ -197,12 +197,6 @@ impl Index {
         self.file_classes[id as usize] = declared;
     }
 
-    pub fn source_path(&self, bin: &str) -> Option<&PathBuf> {
-        match self.classes.get(bin)? {
-            Loc::Source(id) => self.files.get(*id as usize),
-            _ => None,
-        }
-    }
 
     /// The bytes of a class file or ct.sym entry.
     pub fn class_bytes(&self, loc: Loc) -> Option<Vec<u8>> {

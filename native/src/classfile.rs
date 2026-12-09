@@ -138,7 +138,7 @@ pub fn parse(bytes: &[u8]) -> Option<RawClass> {
             interfaces.push(c);
         }
     }
-    let mut members = |r: &mut Reader, methods: bool| -> Option<Vec<RawMember>> {
+    let members = |r: &mut Reader, methods: bool| -> Option<Vec<RawMember>> {
         let count = r.u2()?;
         let mut out = Vec::with_capacity(count as usize);
         for _ in 0..count {

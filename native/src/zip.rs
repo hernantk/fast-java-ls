@@ -9,6 +9,7 @@ use std::path::Path;
 pub struct Entry {
     pub offset: u32,
     pub csize: u32,
+    #[allow(dead_code)]
     pub size: u32,
     pub method: u16,
 }
