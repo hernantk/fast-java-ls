@@ -108,15 +108,26 @@ pub fn diagnostics(w: &World, u: &Unit, check_types: bool) -> Vec<Value> {
         let mut c = n.walk();
         stack.extend(n.children(&mut c));
     }
+    // like javac: with a parse error, only parse errors (the rest would cascade from the recovery)
+    if out.iter().any(|d| d["code"] == "syntax") {
+        out.retain(|d| d["code"] == "syntax");
+    } else if check_types && out.len() <= 100 {
+        out.extend(crate::check::Checker::run(w, u));
+    }
+    for (s, e) in crate::check::unused_imports(u) {
+        let mut d = crate::check::diag(u, s, e, 4, "fjls.unused.import", "Unused import");
+        d["tags"] = json!([1]);
+        out.push(d);
+    }
     out
 }
 
 fn diag(u: &Unit, s: usize, e: usize, msg: &str, code: &str) -> Value {
-    json!({"range": range(u, s, e), "severity": 1, "source": "fast-java-ls", "code": code, "message": msg})
+    crate::check::diag(u, s, e, 1, code, msg)
 }
 
 fn cant_resolve(u: &Unit, n: Node) -> Value {
-    diag(u, n.start_byte(), n.end_byte(), &format!("cannot find symbol\n  symbol:   class {}", u.t(n)), "cant.resolve")
+    diag(u, n.start_byte(), n.end_byte(), &format!("cannot find symbol\n  symbol:   class {}", u.t(n)), "compiler.err.cant.resolve.location")
 }
 
 fn unresolved_type(w: &World, u: &Unit, n: Node) -> Option<Value> {
@@ -157,31 +168,72 @@ fn unresolved_type(w: &World, u: &Unit, n: Node) -> Option<Value> {
 
 // ------------------------------------------------------------------ code actions
 
-pub fn code_actions(w: &World, u: &Unit, diags: &[Value]) -> Vec<Value> {
+pub fn code_actions(w: &World, u: &Unit, diags: &[Value], only: Option<&Vec<Value>>) -> Vec<Value> {
+    let wants = |prefix: &str| only.map_or(true, |o| o.iter().any(|k| k.as_str().map_or(false, |k| k.starts_with(prefix))));
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for d in diags {
-        if !d["message"].as_str().unwrap_or("").starts_with("cannot find symbol") {
-            continue;
-        }
-        let s = pos_offset(u, &d["range"]["start"]);
-        let e = pos_offset(u, &d["range"]["end"]);
-        let Some(name) = u.text.get(s..e).map(|x| x.trim().to_string()) else { continue };
-        for fq in import_candidates(w, &name) {
-            if !seen.insert(fq.clone()) {
-                continue;
+    if wants("quickfix") {
+        let mut seen = HashSet::new();
+        for d in diags {
+            let code = d["code"].as_str().unwrap_or("");
+            let s = pos_offset(u, &d["range"]["start"]);
+            let e = pos_offset(u, &d["range"]["end"]);
+            if code.starts_with("compiler.err.cant.resolve") || code == "compiler.err.cant.apply.symbol" {
+                let Some(name) = u.text.get(s.min(e)..e.max(s)).map(|x| x.trim().to_string()) else { continue };
+                if !name.starts_with(|c: char| c.is_uppercase()) || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                    continue;
+                }
+                let mut n = 0;
+                for fq in import_candidates(w, &name) {
+                    if !seen.insert(fq.clone()) {
+                        continue;
+                    }
+                    let dotted = fq.replace('$', ".");
+                    out.push(json!({
+                        "title": format!("Import '{dotted}'"),
+                        "kind": "quickfix",
+                        "diagnostics": [d],
+                        "isPreferred": n == 0,
+                        "edit": {"changes": {u.uri.clone(): [import_edit(u, &dotted)]}}
+                    }));
+                    n += 1;
+                    if n >= 10 {
+                        break;
+                    }
+                }
+            } else if code == "fjls.unused.import" {
+                out.push(json!({
+                    "title": "Remove unused import",
+                    "kind": "quickfix",
+                    "diagnostics": [d],
+                    "edit": {"changes": {u.uri.clone(): [remove_line(u, s, e)]}}
+                }));
             }
-            let dotted = fq.replace('$', ".");
-            out.push(json!({
-                "title": format!("Import '{dotted}'"),
-                "kind": "quickfix",
-                "diagnostics": [d],
-                "isPreferred": out.is_empty(),
-                "edit": {"changes": {u.uri.clone(): [import_edit(u, &dotted)]}}
-            }));
+        }
+    }
+    if wants("source") {
+        let unused = crate::check::unused_imports(u);
+        if !unused.is_empty() {
+            let edits: Vec<Value> = unused.iter().map(|(s, e)| remove_line(u, *s, *e)).collect();
+            out.push(json!({"title": "Remove unused imports", "kind": "source.organizeImports", "edit": {"changes": {u.uri.clone(): edits}}}));
         }
     }
     out
+}
+
+/// Deletes `s..e`, with its whole line when nothing else is on it.
+fn remove_line(u: &Unit, s: usize, e: usize) -> Value {
+    let t = u.text.as_bytes();
+    let ls = u.text[..s].rfind('\n').map_or(0, |i| i + 1);
+    let mut le = e;
+    while le < t.len() && t[le] != b'\n' {
+        le += 1;
+    }
+    if le < t.len() {
+        le += 1;
+    }
+    let only = u.text[ls..s].trim().is_empty();
+    let (a, b) = if only { (ls, le) } else { (s, e) };
+    json!({"range": range(u, a, b), "newText": ""})
 }
 
 fn import_candidates(w: &World, simple: &str) -> Vec<String> {
@@ -336,6 +388,9 @@ impl<'a> CompletionCtx<'a> {
         if !params.is_empty() && !bare && self.snippets {
             v["command"] = json!({"title": "Signature help", "command": "editor.action.triggerParameterHints"});
         }
+        if acc_has(m.access, crate::classfile::ACC_X_DEPRECATED) {
+            v["tags"] = json!([1]);
+        }
         v
     }
 
@@ -348,14 +403,18 @@ impl<'a> CompletionCtx<'a> {
         } else {
             K_FIELD
         };
-        json!({
+        let mut v = json!({
             "label": f.name,
             "labelDetails": {"description": t},
             "kind": kind,
             "detail": format!("{t} {}", f.name),
             "sortText": format!("1{}", f.name),
             "textEdit": {"range": self.edit_range, "newText": f.name},
-        })
+        });
+        if acc_has(f.access, crate::classfile::ACC_X_DEPRECATED) {
+            v["tags"] = json!([1]);
+        }
+        v
     }
 
     fn type_item(&self, bin: &str, import: bool) -> Value {

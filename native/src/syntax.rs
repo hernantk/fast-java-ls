@@ -23,9 +23,10 @@ pub fn field<'t>(n: Node<'t>, name: &str) -> Option<Node<'t>> {
     n.child_by_field_name(name)
 }
 
+/// Named children without comments: a comment between arguments is not an argument.
 pub fn named_children<'t>(n: Node<'t>) -> Vec<Node<'t>> {
     let mut c = n.walk();
-    n.named_children(&mut c).collect()
+    n.named_children(&mut c).filter(|x| !matches!(x.kind(), "line_comment" | "block_comment")).collect()
 }
 
 pub fn children<'t>(n: Node<'t>) -> Vec<Node<'t>> {

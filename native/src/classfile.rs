@@ -7,6 +7,8 @@ pub struct RawMember {
     pub desc: String,
     pub signature: Option<String>,
     pub param_names: Vec<String>,
+    /// Checked exceptions a method declares (internal names).
+    pub throws: Vec<String>,
 }
 
 pub struct RawClass {
@@ -62,10 +64,76 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Not class-file flags: set on fields and methods marked `@Deprecated` (bits that
+/// fields and methods never use).
+pub const ACC_X_DEPRECATED: u16 = 0x8000;
+pub const ACC_X_REMOVAL: u16 = 0x2000;
+
 enum Cp {
     None,
     Utf8(String),
     Class(u16),
+    Int(i32),
+}
+
+fn cp_utf(cp: &[Cp], i: u16) -> Option<&str> {
+    match cp.get(i as usize)? {
+        Cp::Utf8(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn skip_element_value(a: &mut Reader) -> Option<()> {
+    match a.u1()? {
+        b'e' => {
+            a.u2()?;
+            a.u2()?;
+        }
+        b'@' => skip_annotation(a)?,
+        b'[' => {
+            for _ in 0..a.u2()? {
+                skip_element_value(a)?;
+            }
+        }
+        _ => {
+            a.u2()?;
+        }
+    }
+    Some(())
+}
+
+fn skip_annotation(a: &mut Reader) -> Option<()> {
+    a.u2()?;
+    for _ in 0..a.u2()? {
+        a.u2()?;
+        skip_element_value(a)?;
+    }
+    Some(())
+}
+
+/// The deprecation flags a RuntimeVisibleAnnotations attribute gives.
+fn deprecation(a: &mut Reader, cp: &[Cp]) -> Option<u16> {
+    let mut flags = 0;
+    for _ in 0..a.u2()? {
+        let ty = cp_utf(cp, a.u2()?).unwrap_or("");
+        let is_dep = ty == "Ljava/lang/Deprecated;";
+        if is_dep {
+            flags |= ACC_X_DEPRECATED;
+        }
+        for _ in 0..a.u2()? {
+            let name = cp_utf(cp, a.u2()?).unwrap_or("");
+            if is_dep && name == "forRemoval" {
+                let tag = a.u1()?;
+                let idx = a.u2()?;
+                if tag == b'Z' && matches!(cp.get(idx as usize), Some(Cp::Int(v)) if *v != 0) {
+                    flags |= ACC_X_REMOVAL;
+                }
+            } else {
+                skip_element_value(a)?;
+            }
+        }
+    }
+    Some(flags)
 }
 
 pub fn parse(bytes: &[u8]) -> Option<RawClass> {
@@ -88,7 +156,8 @@ pub fn parse(bytes: &[u8]) -> Option<RawClass> {
                 cp.push(Cp::Utf8(String::from_utf8_lossy(s).into_owned()));
             }
             7 => cp.push(Cp::Class(r.u2()?)),
-            3 | 4 => {
+            3 => cp.push(Cp::Int(r.u4()? as i32)),
+            4 => {
                 r.u4()?;
                 cp.push(Cp::None);
             }
@@ -142,11 +211,12 @@ pub fn parse(bytes: &[u8]) -> Option<RawClass> {
         let count = r.u2()?;
         let mut out = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let access = r.u2()?;
+            let mut access = r.u2()?;
             let name = utf(r.u2()?)?;
             let desc = utf(r.u2()?)?;
             let mut signature = None;
             let mut param_names = Vec::new();
+            let mut throws = Vec::new();
             let mut lvt: Vec<(u16, String)> = Vec::new();
             let na = r.u2()?;
             for _ in 0..na {
@@ -156,6 +226,16 @@ pub fn parse(bytes: &[u8]) -> Option<RawClass> {
                 let mut a = Reader { b: body, i: 0 };
                 match an.as_str() {
                     "Signature" => signature = a.u2().and_then(&utf),
+                    "Deprecated" => access |= ACC_X_DEPRECATED,
+                    "RuntimeVisibleAnnotations" => access |= deprecation(&mut a, &cp).unwrap_or(0),
+                    "Exceptions" if methods => {
+                        let c = a.u2().unwrap_or(0);
+                        for _ in 0..c {
+                            if let Some(t) = a.u2().and_then(&class) {
+                                throws.push(t);
+                            }
+                        }
+                    }
                     "MethodParameters" if methods => {
                         let c = a.u1().unwrap_or(0);
                         for _ in 0..c {
@@ -207,7 +287,7 @@ pub fn parse(bytes: &[u8]) -> Option<RawClass> {
                     slot += if p == "J" || p == "D" { 2 } else { 1 };
                 }
             }
-            out.push(RawMember { access, name, desc, signature, param_names });
+            out.push(RawMember { access, name, desc, signature, param_names, throws });
         }
         Some(out)
     };

@@ -211,6 +211,8 @@ pub struct Method {
     pub varargs: bool,
     pub decl: Option<Decl>,
     pub lombok: Option<&'static str>,
+    /// Exceptions in its `throws` clause.
+    pub throws: Vec<Ty>,
 }
 
 impl Method {
@@ -479,5 +481,10 @@ fn mk_method(m: &RawMember, tparams: Vec<(String, Ty)>, params: Vec<Ty>, ret: Ty
         varargs: m.access & classfile::ACC_VARARGS != 0,
         decl: None,
         lombok: None,
+        throws: if m.signature.as_deref().map_or(false, |s| s.contains('^')) {
+            Vec::new()
+        } else {
+            m.throws.iter().map(|t| Ty::class(&t.replace('/', "."))).collect()
+        },
     }
 }

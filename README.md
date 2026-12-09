@@ -89,25 +89,33 @@ cria arquivos na cópia e confere o build incremental.
 `check_project.py <raiz> [--calls N] -- <comando>` abre todos os arquivos de um projeto que
 compila: conta erros (todos falsos), a cobertura de tipagem da completion e a memória.
 `probe.py` mostra o hover de cada nome das linhas escolhidas, para achar onde a tipagem falha.
+`mutants.py run <raiz> <n> <saída.json> -- <comando>` planta erros em `n` arquivos, um por vez,
+e grava os diagnósticos; `mutants.py compare <referência.json> <candidato.json>` compara dois
+servidores.
 
 ## Desempenho
 
-Medido com `test/bench.py` num projeto Spring Boot 3 com Lombok (262 arquivos), arquivo
-`AuthService.java`, comparando com o jdtls 1.63 que o OpenIDEA instala (mesmas
-initialization-options do IDE, mesmo JDK 25, agente do Lombok), os dois na segunda abertura do
-projeto. Completion depois de `user.` (getters do Lombok); hover e definition em `user`; depois
-um find references, 25 s parado e a memória medida. Os dois devolveram `getId` e
-hover/definition não vazios.
+Medido com `test/bench.py` numa cópia de um projeto Spring Boot 3 com Lombok (262 arquivos),
+arquivo `AuthService.java`, os três servidores na mesma sessão: fast-java-ls (Java), o servidor
+nativo (abaixo) e o jdtls 1.63 que o OpenIDEA instala (mesmas initialization-options do IDE,
+mesmo JDK 25, agente do Lombok). Completion depois de `user.` (getters do Lombok); hover e
+definition em `user`; depois um find references, 25 s parado e a memória medida. "Frio" é a
+primeira abertura do projeto (sem cache); "quente", a segunda. Os três devolveram `getId` e
+hover/definition não vazios na abertura quente.
 
-| | fast-java-ls | jdtls |
-| --- | ---: | ---: |
-| initialize | 0,15 s | 3,1 s |
-| primeira completion útil | 0,5 s | 11,7 s |
-| completion (mediana) | 73 ms | 85 ms |
-| hover / definition (mediana) | 1 ms | 18 / 15 ms |
-| memória parada (RSS) | 289 MB | 1195 MB |
-| pico de memória | 708 MB | 1359 MB |
-| heap vivo após GC | 61 MB | 230 MB |
+| | Java | nativo | jdtls |
+| --- | ---: | ---: | ---: |
+| initialize | 0,14 s | < 0,01 s | 3,2 s |
+| primeira completion útil (frio / quente) | 0,8 / 0,5 s | 3,6 / 0,5 s | 12,2 / 7,6 s |
+| completion (mediana) | 65 ms | 0 ms | 81 ms |
+| hover / definition (mediana) | 1 / 1 ms | 0 / 0 ms | 17 / 15 ms |
+| find references | 1 ms | 2 ms | 324 ms |
+| memória parada (RSS) | 313 MB | 31 MB | 463 MB |
+| pico de memória (frio) | 795 MB | 254 MB | 1315 MB |
+| pico de memória (quente) | 427 MB | 31 MB | 593 MB |
+
+No nativo, a abertura fria e o pico de 254 MB são quase só do Maven calculando o classpath
+(uma vez por `pom.xml`).
 
 Num projeto Spring Boot de 987 arquivos, medido numa cópia:
 
@@ -147,33 +155,66 @@ Como funciona:
   primeira abertura de um projeto o Maven roda uma vez; depois, só quando o `pom.xml` muda.
 - Ainda precisa de um JDK instalado (para `ct.sym` e `src.zip`), mas não o executa.
 
-Recursos: os mesmos de completion, hover (com javadoc), definition (projeto, `-sources.jar`,
-`src.zip`), references, highlight, rename, symbols e signature help. Diferenças em relação à
-versão Java:
-- diagnósticos só de sintaxe e de tipos, anotações e imports não encontrados: sem os erros de
-  tipo do javac (método inexistente, tipos incompatíveis) e sem lint;
-- sem "import não usado" e sem organizar imports; a única code action é importar uma classe;
-- `test_incremental.py` não se aplica (não há build).
+Recursos: os mesmos da versão Java: completion, hover (com javadoc), definition (projeto,
+`-sources.jar`, `src.zip`), references, highlight, rename, symbols, signature help, code actions
+(importar classe, remover import não usado, organizar imports) e diagnósticos.
 
-Medido em cópias de dois projetos Spring Boot 3 com Lombok, com `test/check_project.py`, que
-abre cada arquivo, espera os diagnósticos e pede completion em até 5 chamadas `x.metodo(` por
-arquivo (memória do processo e dos filhos, classpath já em cache):
+Os diagnósticos não vêm do javac: o servidor nativo tem um verificador próprio, que só fala
+quando tem certeza do tipo envolvido (em dúvida, cala). Ele cobre:
+- sintaxe; tipo, anotação, import, variável, método ou campo não encontrado;
+- número de argumentos errado (método e construtor), argumento de tipo incompatível quando só
+  há um método com aquele nome, classe abstrata ou interface instanciada;
+- tipos incompatíveis em declaração, atribuição e `return` (incluindo perda de precisão),
+  `return` sem valor ou com valor em método `void`, falta de `return`, código inalcançável;
+- exceção checada não tratada nem declarada (métodos e construtores);
+- atribuição a variável `final`, variável local já definida, chamada a método `private` de outra
+  classe, método de instância chamado de contexto estático, campo de instância em `record`;
+- os mesmos lints da versão Java: `deprecation`/`removal`, `divzero`, `empty`, `fallthrough`,
+  `finally`, `cast` (cast redundante) e `static`; e "import não usado".
+
+Como o javac, quando o arquivo tem erro de sintaxe só os erros de sintaxe aparecem.
+
+Não cobre: `unchecked`, inicialização definida (`variable might not have been initialized`),
+resolução completa de sobrecarga e de inferência genérica (só o número de argumentos), e as
+checagens de classe (método abstrato não implementado, `@Override` sem método, herança).
+`test_incremental.py` não se aplica (não há build).
+
+### Comparação com a versão Java
+
+Em cópias de três projetos Spring Boot 3 com Lombok (262, 278 e 987 arquivos), com
+`test/check_project.py`: abre cada arquivo, espera os diagnósticos e pede completion em até 15
+chamadas `x.metodo(` por arquivo, conferindo se o método chamado aparece na lista. Memória do
+processo e dos filhos.
 
 | | Java | nativo |
 | --- | ---: | ---: |
-| 262 arquivos: tempo total | 79–114 s | 2,1 s |
-| 262 arquivos: pico de memória | 1187–1316 MB | 45 MB |
-| 262 arquivos: parado depois | 394–497 MB | 45 MB |
-| erros falsos | 0 | 0 |
+| tempo total (262 / 278 / 987 arquivos) | 185 / 444 / 1141 s | 55 / 22 / 200 s |
+| pico de memória | 1365 / 3055 / 2578 MB | 259 / 249 / 251 MB |
+| parado depois | 501 / 1780 / 1098 MB | 57 / 54 / 77 MB |
+| erros falsos | 0 / 1001 / 0 | 0 / 0 / 0 |
+| completion com o método certo | 98,4 / 92,9 / 99,9% | 97,9 / 99,1 / 99,3% |
 
-No `bench.py` (mesmo arquivo e passos da tabela de desempenho acima): primeira completion útil
-em 0,5 s, completion/hover/definition em 0–1 ms, memória parada 30 MB (Java 289 MB, jdtls
-1195 MB). Na primeira abertura, com o Maven calculando o classpath, o pico chega a 252 MB, quase
-tudo do Maven, e a primeira completion útil sai em 3,5 s.
+O pico do nativo é o Maven calculando o classpath na primeira abertura (sem ele: 50–73 MB). O
+projeto de 278 arquivos compila, mas a versão Java acusa 1001 erros nele (causa não investigada).
 
-Com 15 chamadas por arquivo, a completion depois do ponto ofereceu o método chamado em 97–99%
-dos casos nos três projetos medidos (262, 278 e 987 arquivos); o que falta são sobretudo method
-references com genéricos e nomes de classe totalmente qualificados no meio de expressões.
+**Paridade dos diagnósticos**, com `test/mutants.py`: escolhe 40 arquivos de cada projeto e, em
+cada um, planta um erro por vez (25 tipos: variável, método ou campo inexistente, argumento a
+mais ou a menos, tipos incompatíveis, exceção não tratada, falta de `return`, código
+inalcançável, `final` reatribuída, variável duplicada, import apagado, import não usado,
+chamada deprecated, divisão por zero, `if` vazio, fall-through, cast redundante, membro estático
+via instância...). `mutants.py run` grava os diagnósticos de cada servidor e `mutants.py compare`
+conta, por tipo, quantos dos erros que a versão Java acusa o nativo também acusa na mesma linha:
+
+| projeto | encontrados pelo nativo |
+| --- | ---: |
+| 262 arquivos | 476 de 477 |
+| 987 arquivos | 672 de 674 |
+| 278 arquivos | 610 de 612 |
+
+As poucas linhas em que só o nativo acusa algo são erros reais que a versão Java não mostra
+(usos de uma classe cujo import foi apagado, dentro de corpos de método) ou, no projeto de 278
+arquivos, erros plantados que a versão Java perde por causa do build quebrado. Isso mede os 25
+tipos plantados, não tudo que o javac acusa: veja acima o que o verificador não cobre.
 
 ## Limitações
 

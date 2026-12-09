@@ -24,6 +24,7 @@ pub enum Event {
 pub struct Loaded {
     pub classpath_ok: bool,
     pub src_zip: Option<PathBuf>,
+    pub lombok_config: bool,
 }
 
 pub fn read_message(r: &mut impl BufRead) -> io::Result<Option<Value>> {
@@ -227,7 +228,7 @@ impl Server {
             "workspace/symbol" => features::workspace_symbols(w, p["query"].as_str().unwrap_or("")),
             "textDocument/signatureHelp" => self.unit(p).map_or(Value::Null, |u| features::signature_help(w, &u, off(&u))),
             "textDocument/codeAction" => match self.unit(p) {
-                Some(u) => Value::Array(features::code_actions(w, &u, p["context"]["diagnostics"].as_array().map(|a| a.as_slice()).unwrap_or(&[]))),
+                Some(u) => Value::Array(features::code_actions(w, &u, p["context"]["diagnostics"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), p["context"]["only"].as_array())),
                 None => Value::Null,
             },
             m if m.starts_with("$/") => Value::Null,
@@ -236,7 +237,7 @@ impl Server {
     }
 
     fn initialize(&mut self, p: &Value) -> Value {
-        self.snippets = p["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"].as_bool().unwrap_or(false);
+        self.snippets = p["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"].as_bool().unwrap_or(true);
         self.root = p["rootUri"]
             .as_str()
             .and_then(text::uri_to_path)
@@ -257,7 +258,7 @@ impl Server {
                 "workspaceSymbolProvider": true,
                 "renameProvider": {"prepareProvider": true},
                 "signatureHelpProvider": {"triggerCharacters": ["(", ","], "retriggerCharacters": [","]},
-                "codeActionProvider": {"codeActionKinds": ["quickfix"]},
+                "codeActionProvider": {"codeActionKinds": ["quickfix", "source.organizeImports"]},
             },
             "serverInfo": {"name": "fast-java-ls", "version": env!("CARGO_PKG_VERSION")}
         })
@@ -278,7 +279,8 @@ impl Server {
             let ix = Index::build(&project);
             let ok = project.classpath_origin != "none" && project.jdk.as_ref().map_or(false, |j| j.ct_sym.is_some());
             log!("project ready in {}ms (release {}, classpath {})", t0.elapsed().as_millis(), project.release, project.classpath_origin);
-            let info = Loaded { classpath_ok: ok, src_zip: project.jdk.as_ref().and_then(|j| j.src_zip.clone()) };
+            let lombok_config = crate::check::has_lombok_config(&project.root);
+            let info = Loaded { classpath_ok: ok, src_zip: project.jdk.as_ref().and_then(|j| j.src_zip.clone()), lombok_config };
             let _ = tx.send(Event::Loaded(Box::new(ix), info));
         });
     }
@@ -287,6 +289,7 @@ impl Server {
         self.loading = false;
         self.world.index = ix;
         self.world.src_zip = info.src_zip;
+        self.world.lombok_config = info.lombok_config;
         self.world.clear_models();
         self.world.ready = true;
         self.classpath_ok = info.classpath_ok;

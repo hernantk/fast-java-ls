@@ -5,6 +5,7 @@ macro_rules! log {
 }
 
 mod analysis;
+mod check;
 mod classfile;
 mod features;
 mod index;

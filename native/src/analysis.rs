@@ -67,6 +67,8 @@ pub struct World {
     disk_units: RefCell<HashMap<u32, Rc<Unit>>>,
     pub src_cache: PathBuf,
     pub src_zip: Option<PathBuf>,
+    /// A lombok.config somewhere in the project: Lombok classes are not checked.
+    pub lombok_config: bool,
 }
 
 const OBJECT: &str = "java.lang.Object";
@@ -82,6 +84,7 @@ impl World {
             disk_units: RefCell::new(HashMap::new()),
             src_cache,
             src_zip: None,
+            lombok_config: false,
         }
     }
 
@@ -181,7 +184,7 @@ impl World {
         }
     }
 
-    fn uses_lombok(ctx: &FileCtx) -> bool {
+    pub fn uses_lombok(ctx: &FileCtx) -> bool {
         ctx.single.iter().any(|s| s.starts_with("lombok.")) || ctx.on_demand.iter().any(|s| s == "lombok" || s.starts_with("lombok."))
     }
 
@@ -268,6 +271,7 @@ impl World {
                     varargs: false,
                     decl: decl_of(*n),
                     lombok: None,
+                    throws: vec![],
                 });
             }
             m.methods.push(Method {
@@ -280,6 +284,7 @@ impl World {
                 varargs: false,
                 decl: field(decl, "name").and_then(decl_of),
                 lombok: None,
+                throws: vec![],
             });
         }
         let Some(body) = field(decl, "body") else { return m };
@@ -337,7 +342,7 @@ impl World {
                     let ret = field(c, "type").map_or(Ty::Unknown, |t| self.ty_of_type(u, t));
                     let ret = with_dims(ret, field(c, "dimensions").map_or(0, |x| u.t(x).matches('[').count()));
                     let (params, names, varargs) = self.params(u, field(c, "parameters"));
-                    m.methods.push(Method { name: u.t(n).to_string(), tparams, params, param_names: names, ret, access: acc, varargs, decl: decl_of(n), lombok: None });
+                    m.methods.push(Method { name: u.t(n).to_string(), tparams, params, param_names: names, ret, access: acc, varargs, decl: decl_of(n), lombok: None, throws: self.throws_of(u, c) });
                 }
                 "constructor_declaration" | "compact_constructor_declaration" => {
                     has_ctor = true;
@@ -356,6 +361,7 @@ impl World {
                         varargs,
                         decl: field(c, "name").and_then(decl_of),
                         lombok: None,
+                        throws: self.throws_of(u, c),
                     });
                 }
                 k if syntax::is_type_decl(k) => {
@@ -497,6 +503,16 @@ impl World {
             m.nested.push(bname.clone());
             self.models.borrow_mut().insert(bname, Some(Rc::new(b)));
         }
+    }
+
+    /// The types in a declaration's `throws` clause.
+    fn throws_of(&self, u: &Unit, decl: Node) -> Vec<Ty> {
+        named_children(decl)
+            .into_iter()
+            .filter(|c| c.kind() == "throws")
+            .flat_map(named_children)
+            .map(|t| self.ty_of_type(u, t))
+            .collect()
     }
 
     fn type_params(&self, u: &Unit, tp: Option<Node>) -> Vec<(String, Ty)> {
@@ -1796,6 +1812,12 @@ fn access_of(m: &syntax::Mods) -> u16 {
             a |= f;
         }
     }
+    if let Some(args) = m.annotation("Deprecated") {
+        a |= crate::classfile::ACC_X_DEPRECATED;
+        if syntax::compact(args).contains("forRemoval=true") {
+            a |= crate::classfile::ACC_X_REMOVAL;
+        }
+    }
     a
 }
 
@@ -1808,7 +1830,7 @@ fn capitalize(s: &str) -> String {
 }
 
 fn synthetic(name: &str, params: Vec<Ty>, names: Vec<String>, ret: Ty, access: u16, decl: Option<Decl>) -> Method {
-    Method { name: name.into(), tparams: vec![], params, param_names: names, ret, access, varargs: false, decl, lombok: None }
+    Method { name: name.into(), tparams: vec![], params, param_names: names, ret, access, varargs: false, decl, lombok: None, throws: vec![] }
 }
 
 trait Tag {

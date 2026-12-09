@@ -67,14 +67,18 @@ class Client:
     def notify(self, method, params):
         self._send({"jsonrpc": "2.0", "method": method, "params": params})
 
-    def wait_diagnostics(self, uri, after, timeout=180):
+    def wait_diagnostics(self, uri, after, timeout=180, version=None):
+        """The first diagnostics for `uri` published after `after` (and for `version`, if given)."""
+        def match(t, n):
+            return (t >= after and n.get("method") == "textDocument/publishDiagnostics"
+                    and n["params"]["uri"].lower() == uri.lower()
+                    and (version is None or n["params"].get("version") == version))
         with self.cv:
-            ok = self.cv.wait_for(lambda: any(t >= after and n.get("method") == "textDocument/publishDiagnostics"
-                                               and n["params"]["uri"].lower() == uri.lower() for t, n in self.notifications), timeout)
+            ok = self.cv.wait_for(lambda: any(match(t, n) for t, n in self.notifications), timeout)
             if not ok:
                 return None, None
             for t, n in self.notifications:
-                if t >= after and n.get("method") == "textDocument/publishDiagnostics" and n["params"]["uri"].lower() == uri.lower():
+                if match(t, n):
                     return n["params"]["diagnostics"], t
         return None, None
 
