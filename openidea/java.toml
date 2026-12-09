@@ -35,13 +35,11 @@ install-hint = "Install Microsoft java-debug (Settings › Languages & Framework
 # Its lazy values are toString() of objects whose class overrides it.
 resolve-lazy-variables = true
 
-# fast-java-ls: javac-based server (completion, diagnostics, navigation, rename, Lombok),
-# installed in %LOCALAPPDATA%/fast-java-ls/bin. While it is present, the jdtls fallback
-# below does not start. Run still works (the IDE builds with Maven/Gradle and reads the
-# classpath from the build model), but the Java debugger needs jdtls or java-analyzer: to
-# debug a project, pick another server for it in
-# Settings › Languages & Frameworks › Language Servers › Language server for Java,
-# or delete this file to restore the built-in definition.
+# fast-java-ls: completion, diagnostics, navigation, rename, Lombok; installed in
+# %LOCALAPPDATA%/fast-java-ls/bin. While it is present, the jdtls fallback below does not
+# start. Run works without it (the IDE builds with Maven/Gradle and reads the classpath
+# from the build model). Debugging comes from java-analyzer below: install it in
+# Settings › Languages & Frameworks › Language Servers to enable the debugger.
 [[language-servers]]
 name = "fast-java-ls"
 command = '@FJLS_EXE@'
@@ -50,9 +48,14 @@ install-hint = "Build and install fast-java-ls (see its README)"
 
 # java-analyzer: a native Java server that imports Maven / Gradle builds itself and
 # also serves debugging (`java-analyzer dap`) and the run classpath without jdtls.
+# Optional debugger for fast-java-ls: once installed it runs side by side, and the IDE
+# debugs with `java-analyzer dap` because a java-analyzer serves the module. `features`
+# keeps it out of completion, diagnostics and the rest, which fast-java-ls answers; delete
+# the `features` line to use java-analyzer for code insight as well.
 [[language-servers]]
 name = "java-analyzer"
 command = "java-analyzer"
+features = ["folding-range"]
 root-markers = ["java-analyzer.toml", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "build.xml", ".project"]
 install-hint = "Install java-analyzer in Settings › Languages & Frameworks › Language Servers (https://github.com/l0ng-ai/java-analyzer)"
 

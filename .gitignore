@@ -4,3 +4,4 @@ test/sample/target/
 __pycache__/
 *.class
 *.jsa
+native/target/
